@@ -7,18 +7,21 @@ may do what, how work is assigned and approved, and how attendance is recorded.
 
 ## 1. Roles
 
-Seven workspace roles. The two added most recently — `PROJECT_MANAGER` and `HR`
-— exist to run work and people **without** touching money.
+Nine workspace roles. `PROJECT_MANAGER` and `HR` run work and people without
+implicit access to the business's books. Permission roles describe application
+authority, not employment status or a worker's job title.
 
 | Role | Runs | Sees money |
 |---|---|---|
 | `OWNER` | everything | yes |
 | `ADMIN` | everything except deleting the workspace | yes |
+| `GENERAL_MANAGER` | operations, people, delivery, ticketing, and financial operations within its permission limits | yes |
 | `ACCOUNTANT` | the books, across every cashbook | yes |
 | `SUB_ACCOUNTANT` | the books, limited to granted cashbooks | yes |
 | `PROJECT_MANAGER` | projects, tasks, assignment, task approvals | **no** |
 | `HR` | attendance, schedules, leave, overtime, work reports | **no** |
 | `MEMBER` | their own work | no |
+| `DEVELOPER` | integrations and workspace API keys | no implicit financial access |
 
 `PROJECT_MANAGER` and `HR` hold **no** `ACCOUNTING` permission and, critically,
 no `ACCESS_ALL_CASHBOOKS`. A book is reachable only through an explicit
@@ -37,6 +40,12 @@ Two consequences worth stating, because both are load-bearing:
   cannot route around the money ban through a second account. `members.service`
   checks the **target's current role** against the same list, which is what also
   stops HR demoting an existing admin.
+
+Member removal enforces the same actor/target boundary inside its transaction.
+The proposed separation of workspace access, employment periods, contracts, and
+issued documents is documented in
+[`workforce-contracts-and-certificates.md`](workforce-contracts-and-certificates.md).
+Those features are not implemented by the existing membership model.
 
 ### Permission bundles
 
