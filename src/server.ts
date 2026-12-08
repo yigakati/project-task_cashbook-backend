@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { startWorkforceScheduler } from './jobs/workforceScheduler';
 import { startHousingScheduler } from './jobs/housingScheduler';
 import './config/container';
 import app from './app';
@@ -32,14 +33,18 @@ async function bootstrap() {
             await redis.ping();
             logger.info('✅ Redis connected');
         } catch (redisError) {
-            logger.warn('⚠️  Redis connection failed, some features may be degraded', { error: redisError });
+            logger.warn('⚠️  Redis connection failed, some features may be degraded', {
+                error: redisError,
+            });
         }
 
         // Ensure MinIO bucket exists
         try {
             await ensureBucket();
         } catch (minioError) {
-            logger.warn('⚠️  MinIO connection failed, file features may be degraded', { error: minioError });
+            logger.warn('⚠️  MinIO connection failed, file features may be degraded', {
+                error: minioError,
+            });
         }
 
         // Make superadmin grants match SUPER_ADMIN_EMAILS. Non-fatal: a failure
@@ -61,7 +66,10 @@ async function bootstrap() {
         try {
             const { container } = await import('tsyringe');
             const result = await container.resolve(ReviewAccountService).ensure();
-            logger.info('Review account check complete', { status: result.status, email: result.email });
+            logger.info('Review account check complete', {
+                status: result.status,
+                email: result.email,
+            });
         } catch (error) {
             logger.warn('⚠️  Review account check failed', { error });
         }
@@ -73,6 +81,7 @@ async function bootstrap() {
         let attendanceInterval: NodeJS.Timeout | null = null;
         let accountDeletionInterval: NodeJS.Timeout | null = null;
         let housingInterval: NodeJS.Timeout | null = null;
+        let workforceInterval: NodeJS.Timeout | null = null;
         let targetsInterval: NodeJS.Timeout | null = null;
         try {
             workers = startWorkers();
@@ -86,12 +95,15 @@ async function bootstrap() {
             accountDeletionInterval = startAccountDeletionScheduler();
             targetsInterval = startTargetsScheduler();
         } catch (workerError) {
-            logger.warn('⚠️  Failed to start workers, background jobs will not process', { error: workerError });
+            logger.warn('⚠️  Failed to start workers, background jobs will not process', {
+                error: workerError,
+            });
         }
 
         // Housing reminders write in-app notifications directly and can run
         // even when the queue workers are unavailable.
         housingInterval = startHousingScheduler();
+        workforceInterval = startWorkforceScheduler();
 
         // Start HTTP server
         const server = app.listen(PORT, () => {
@@ -126,6 +138,7 @@ async function bootstrap() {
                 if (attendanceInterval) clearInterval(attendanceInterval);
                 if (accountDeletionInterval) clearInterval(accountDeletionInterval);
                 if (housingInterval) clearInterval(housingInterval);
+                if (workforceInterval) clearInterval(workforceInterval);
                 if (targetsInterval) clearInterval(targetsInterval);
                 if (workers) {
                     try {

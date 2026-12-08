@@ -60,7 +60,16 @@ import integrationRoutes from '../modules/integration/integration.routes';
 import { housingWorkspaceRouter, housingTenantRouter } from '../modules/housing/housing.routes';
 import rentalIssuesRouter from '../modules/rental-issues/rental-issues.routes';
 
+import {
+    workforceRouter,
+    workforceMeRouter,
+    workforcePublicRouter,
+} from '../modules/workforce/workforce.routes';
+
 const router = Router();
+router.use('/workspaces/:workspaceId/workforce', workforceRouter);
+router.use('/me', workforceMeRouter);
+router.use('/work-documents', workforcePublicRouter);
 router.use('/workspaces/:workspaceId/housing', housingWorkspaceRouter);
 router.use('/housing', housingTenantRouter);
 router.use('/rental-issues', rentalIssuesRouter);
