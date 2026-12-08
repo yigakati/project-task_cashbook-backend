@@ -47,7 +47,7 @@ interface SessionAggregate {
 
 @injectable()
 export class AttendanceRollupService {
-    constructor(@inject('PrismaClient') private prisma: PrismaClient) { }
+    constructor(@inject('PrismaClient') private prisma: PrismaClient) {}
 
     /**
      * Recompute one business date for every tracked member.
@@ -76,7 +76,11 @@ export class AttendanceRollupService {
         let written = 0;
         for (const member of members) {
             const schedule = await resolveSchedule(
-                this.prisma, workspaceId, member.userId, businessDate, clock,
+                this.prisma,
+                workspaceId,
+                member.userId,
+                businessDate,
+                clock,
             );
             const worked = sessions.get(member.userId);
             const leave = onLeave.get(member.userId);
@@ -88,11 +92,11 @@ export class AttendanceRollupService {
             // otherwise-untracked late night payable.
             const raw = worked?.rawOvertimeMinutes ?? 0;
             const approved = await this.approvedOvertimeMinutes(
-                workspaceId, member.userId, dateColumn,
+                workspaceId,
+                member.userId,
+                dateColumn,
             );
-            const counted = settings?.overtimeTrackingEnabled
-                ? raw
-                : Math.min(raw, approved ?? 0);
+            const counted = settings?.overtimeTrackingEnabled ? raw : Math.min(raw, approved ?? 0);
 
             await this.prisma.attendanceDay.upsert({
                 where: {
@@ -138,9 +142,7 @@ export class AttendanceRollupService {
                 },
             });
             if (settings?.flagsEnabled !== false) {
-                await this.raiseFlagsFor(
-                    workspaceId, member.userId, dateColumn, status, worked,
-                );
+                await this.raiseFlagsFor(workspaceId, member.userId, dateColumn, status, worked);
             }
             written += 1;
         }
@@ -261,9 +263,24 @@ export class AttendanceRollupService {
      * who are simply not on the clock.
      */
     private async trackedMembers(workspaceId: string, date: Date) {
-        return this.prisma.workspaceMember.findMany({
+        const profiles = await this.prisma.workerProfile.findMany({
+            where: { workspaceId, userId: { not: null } },
+            select: {
+                userId: true,
+                engagements: {
+                    where: {
+                        attendanceTracked: true,
+                        startDate: { lte: date },
+                        OR: [{ endDate: null }, { endDate: { gte: date } }],
+                    },
+                    select: { id: true },
+                },
+            },
+        });
+        const legacy = await this.prisma.workspaceMember.findMany({
             where: {
                 workspaceId,
+                userId: { notIn: profiles.map((p) => p.userId!) },
                 attendanceTracked: true,
                 AND: [
                     { OR: [{ employmentStartDate: null }, { employmentStartDate: { lte: date } }] },
@@ -272,6 +289,10 @@ export class AttendanceRollupService {
             },
             select: { userId: true },
         });
+        return [
+            ...legacy,
+            ...profiles.filter((p) => p.engagements.length > 0).map((p) => ({ userId: p.userId! })),
+        ];
     }
 
     /** Closed sessions on the date, summed per person. */
@@ -323,7 +344,10 @@ export class AttendanceRollupService {
                     current.lateMinutes = Math.max(0, late);
                 }
             }
-            if (session.clockOut && (!current.lastClockOut || session.clockOut > current.lastClockOut)) {
+            if (
+                session.clockOut &&
+                (!current.lastClockOut || session.clockOut > current.lastClockOut)
+            ) {
                 current.lastClockOut = session.clockOut;
             }
 

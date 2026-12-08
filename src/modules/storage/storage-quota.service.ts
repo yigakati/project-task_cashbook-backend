@@ -226,7 +226,12 @@ export class StorageQuotaService {
             },
             ...kindTotals.map((t) => ({ ...t, label: KIND_LABELS[t.kind] })),
         ];
-        const usedBytes = breakdown.reduce((sum, b) => sum + b.bytes, 0);
+        const confidential = await this.prisma.attachment.aggregate({
+            where: { workspaceId, isDeleted: false, workerAssetId: { not: null } },
+            _sum: { fileSize: true },
+        });
+        const usedBytes =
+            breakdown.reduce((sum, b) => sum + b.bytes, 0) + (confidential._sum.fileSize ?? 0);
 
         return {
             usedBytes,
@@ -272,6 +277,7 @@ export class StorageQuotaService {
         const where: Prisma.AttachmentWhereInput = {
             workspaceId,
             isDeleted: false,
+            workerAssetId: null,
             ...(params.kind !== 'all' ? KIND_FILTERS[params.kind] : {}),
         };
 

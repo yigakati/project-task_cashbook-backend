@@ -8,11 +8,22 @@ import {
     WorkSessionStatus,
 } from '@prisma/client';
 import { TimeTrackingRepository } from './time-tracking.repository';
-import { NotFoundError, AuthorizationError, AppError, ConflictError } from '../../core/errors/AppError';
-import { WorkspaceClock, clockFor, invalidateClock, toDateColumn } from '../../core/time/workspace-clock';
+import {
+    NotFoundError,
+    AuthorizationError,
+    AppError,
+    ConflictError,
+} from '../../core/errors/AppError';
+import {
+    WorkspaceClock,
+    clockFor,
+    invalidateClock,
+    toDateColumn,
+} from '../../core/time/workspace-clock';
 import { resolveSchedule } from '../../core/time/schedule-resolver';
 import { evaluateGeofence, type GeofenceEnforcement } from '../../core/time/geo';
 import { PresenceService } from '../attendance/presence.service';
+import { resolveWorkspaceRole } from '../../core/authz/workspace-access';
 import { workspaceUserCan } from '../../core/authz/workspace-access';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
 import { AuditAction, WorkspaceRole } from '../../core/types';
@@ -36,16 +47,17 @@ function computeMinutes(start: Date, end: Date): number {
     return Math.max(0, Math.floor((end.getTime() - start.getTime()) / 60_000));
 }
 
-function distanceMeters(a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }): number {
+function distanceMeters(
+    a: { latitude: number; longitude: number },
+    b: { latitude: number; longitude: number },
+): number {
     const earthRadiusMeters = 6_371_000;
-    const toRadians = (degrees: number) => degrees * Math.PI / 180;
+    const toRadians = (degrees: number) => (degrees * Math.PI) / 180;
     const dLat = toRadians(b.latitude - a.latitude);
     const dLon = toRadians(b.longitude - a.longitude);
     const lat1 = toRadians(a.latitude);
     const lat2 = toRadians(b.latitude);
-    const h =
-        Math.sin(dLat / 2) ** 2 +
-        Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
     return 2 * earthRadiusMeters * Math.asin(Math.sqrt(h));
 }
 
@@ -104,7 +116,11 @@ export class TimeTrackingService {
             where: { workspaceId_userId: { workspaceId, userId: targetUserId } },
         });
         if (!membership) {
-            throw new AppError('User is not a member of this workspace', 400, 'USER_NOT_IN_WORKSPACE');
+            throw new AppError(
+                'User is not a member of this workspace',
+                400,
+                'USER_NOT_IN_WORKSPACE',
+            );
         }
     }
 
@@ -237,16 +253,22 @@ export class TimeTrackingService {
                 OR: [
                     { taskId: null },
                     ...(settings?.allowTaskSiteClockIn && taskId
-                        ? [{
-                            taskId,
-                            task: { assignments: { some: { userId } } },
-                        }]
+                        ? [
+                              {
+                                  taskId,
+                                  task: { assignments: { some: { userId } } },
+                              },
+                          ]
                         : []),
                 ],
             },
             select: {
-                id: true, name: true, latitude: true, longitude: true,
-                radiusMeters: true, taskId: true,
+                id: true,
+                name: true,
+                latitude: true,
+                longitude: true,
+                radiusMeters: true,
+                taskId: true,
             },
         });
 
@@ -311,10 +333,7 @@ export class TimeTrackingService {
                 AND: [
                     { clockIn: { lt: end } },
                     {
-                        OR: [
-                            { clockOut: null },
-                            { clockOut: { gt: start } },
-                        ],
+                        OR: [{ clockOut: null }, { clockOut: { gt: start } }],
                     },
                 ],
             },
@@ -324,7 +343,11 @@ export class TimeTrackingService {
         }
     }
 
-    private async assertProjectMemberOrManager(projectId: string, workspaceId: string, userId: string) {
+    private async assertProjectMemberOrManager(
+        projectId: string,
+        workspaceId: string,
+        userId: string,
+    ) {
         // Delivery, not attendance: whoever runs projects may log against any of
         // them, and HR — who can see everyone's hours — may not.
         if (await this.can(workspaceId, userId, WorkspacePermission.MANAGE_PROJECTS)) return;
@@ -332,7 +355,9 @@ export class TimeTrackingService {
             where: { projectId_userId: { projectId, userId } },
         });
         if (!membership) {
-            throw new AuthorizationError('You must be a project member to track time on this project');
+            throw new AuthorizationError(
+                'You must be a project member to track time on this project',
+            );
         }
     }
 
@@ -356,16 +381,27 @@ export class TimeTrackingService {
             });
             if (!task || task.workspaceId !== workspaceId) throw new NotFoundError('Task');
             if (projectId && task.projectId !== projectId) {
-                throw new AppError('Task does not belong to the selected project', 400, 'TASK_PROJECT_MISMATCH');
+                throw new AppError(
+                    'Task does not belong to the selected project',
+                    400,
+                    'TASK_PROJECT_MISMATCH',
+                );
             }
             if (!projectId && task.projectId) projectId = task.projectId;
             if (task.project?.status === 'ARCHIVED') {
                 throw new AppError(archivedMessage, 400, 'PROJECT_ARCHIVED');
             }
-            if (!task.projectId && !(await this.can(workspaceId, userId, WorkspacePermission.MANAGE_TASKS))) {
-                const isTaskParticipant = task.createdById === userId || task.assignments.some((a) => a.userId === userId);
+            if (
+                !task.projectId &&
+                !(await this.can(workspaceId, userId, WorkspacePermission.MANAGE_TASKS))
+            ) {
+                const isTaskParticipant =
+                    task.createdById === userId ||
+                    task.assignments.some((a) => a.userId === userId);
                 if (!isTaskParticipant) {
-                    throw new AuthorizationError('You can only track time on tasks you created or are assigned to');
+                    throw new AuthorizationError(
+                        'You can only track time on tasks you created or are assigned to',
+                    );
                 }
             }
         }
@@ -420,7 +456,11 @@ export class TimeTrackingService {
         const endTime = dto.endTime ? new Date(dto.endTime) : null;
 
         if (dto.source === TimeEntrySource.TIMER) {
-            throw new AppError('Timer entries must be started through the timer endpoint', 400, 'INVALID_TIME_SOURCE');
+            throw new AppError(
+                'Timer entries must be started through the timer endpoint',
+                400,
+                'INVALID_TIME_SOURCE',
+            );
         }
         if (!endTime) {
             throw new AppError('Manual time entries require an endTime', 400, 'INVALID_TIME_RANGE');
@@ -439,8 +479,14 @@ export class TimeTrackingService {
 
         // Overlap check (only for completed manual entries)
         if (endTime) {
-            const overlap = await this.repo.findOverlappingEntry(userId, workspaceId, startTime, endTime);
-            if (overlap) throw new ConflictError('This time range overlaps with an existing time entry');
+            const overlap = await this.repo.findOverlappingEntry(
+                userId,
+                workspaceId,
+                startTime,
+                endTime,
+            );
+            if (overlap)
+                throw new ConflictError('This time range overlaps with an existing time entry');
         }
 
         const durationMinutes = endTime ? computeMinutes(startTime, endTime) : null;
@@ -490,18 +536,33 @@ export class TimeTrackingService {
         throw new AuthorizationError('You can only modify your own time entries');
     }
 
-    async updateTimeEntry(entryId: string, workspaceId: string, userId: string, dto: UpdateTimeEntryDto) {
+    async updateTimeEntry(
+        entryId: string,
+        workspaceId: string,
+        userId: string,
+        dto: UpdateTimeEntryDto,
+    ) {
         const entry = await this.assertCanModifyEntry(entryId, workspaceId, userId);
 
-        if ((entry as any).isLocked && entry.userId === userId
-            && !(await this.can(workspaceId, userId, WorkspacePermission.EDIT_OTHERS_TIME))) {
-            throw new AppError('This time entry is locked. Ask a workspace admin to unlock it.', 400, 'TIME_ENTRY_LOCKED');
+        if (
+            (entry as any).isLocked &&
+            entry.userId === userId &&
+            !(await this.can(workspaceId, userId, WorkspacePermission.EDIT_OTHERS_TIME))
+        ) {
+            throw new AppError(
+                'This time entry is locked. Ask a workspace admin to unlock it.',
+                400,
+                'TIME_ENTRY_LOCKED',
+            );
         }
 
         const startTime = dto.startTime ? new Date(dto.startTime) : entry.startTime;
-        const endTime   = dto.endTime !== undefined
-            ? (dto.endTime ? new Date(dto.endTime) : null)
-            : entry.endTime;
+        const endTime =
+            dto.endTime !== undefined
+                ? dto.endTime
+                    ? new Date(dto.endTime)
+                    : null
+                : entry.endTime;
 
         if (endTime && endTime <= startTime) {
             throw new AppError('endTime must be after startTime', 400, 'INVALID_TIME_RANGE');
@@ -524,7 +585,11 @@ export class TimeTrackingService {
         projectId = resolved.projectId;
 
         if (!taskId && !projectId) {
-            throw new AppError('Either taskId or projectId is required', 400, 'INVALID_TIME_TARGET');
+            throw new AppError(
+                'Either taskId or projectId is required',
+                400,
+                'INVALID_TIME_TARGET',
+            );
         }
         if (entry.source === TimeEntrySource.MANUAL && !endTime) {
             throw new AppError('Manual time entries require an endTime', 400, 'INVALID_TIME_RANGE');
@@ -538,7 +603,8 @@ export class TimeTrackingService {
                 endTime,
                 entryId,
             );
-            if (overlap) throw new ConflictError('Updated time range overlaps with an existing entry');
+            if (overlap)
+                throw new ConflictError('Updated time range overlaps with an existing entry');
         }
 
         const durationMinutes = endTime ? computeMinutes(startTime, endTime) : null;
@@ -557,7 +623,13 @@ export class TimeTrackingService {
         });
 
         await this.prisma.auditLog.create({
-            data: { userId, workspaceId, action: AuditAction.TIME_ENTRY_UPDATED, resource: 'time_entry', resourceId: entryId },
+            data: {
+                userId,
+                workspaceId,
+                action: AuditAction.TIME_ENTRY_UPDATED,
+                resource: 'time_entry',
+                resourceId: entryId,
+            },
         });
 
         return updated;
@@ -570,7 +642,9 @@ export class TimeTrackingService {
         dto: LockTimeEntryDto,
     ) {
         await this.assertCan(
-            workspaceId, userId, WorkspacePermission.EDIT_OTHERS_TIME,
+            workspaceId,
+            userId,
+            WorkspacePermission.EDIT_OTHERS_TIME,
             'You cannot lock or unlock time entries in this workspace',
         );
         const entry = await this.repo.findTimeEntryById(entryId);
@@ -585,7 +659,9 @@ export class TimeTrackingService {
             data: {
                 userId,
                 workspaceId,
-                action: dto.isLocked ? AuditAction.TIME_ENTRY_LOCKED : AuditAction.TIME_ENTRY_UNLOCKED,
+                action: dto.isLocked
+                    ? AuditAction.TIME_ENTRY_LOCKED
+                    : AuditAction.TIME_ENTRY_UNLOCKED,
                 resource: 'time_entry',
                 resourceId: entryId,
             },
@@ -605,14 +681,15 @@ export class TimeTrackingService {
         // 22:30 UTC entry is 01:30 the next LOCAL day, and slicing the ISO
         // string filed it under the wrong one — the same class of bug the
         // business_date column was added to end.
-        const groupExpr = {
-            user: Prisma.sql`te.user_id::text`,
-            task: Prisma.sql`te.task_id::text`,
-            day: Prisma.sql`te.business_date::text`,
-            project: Prisma.sql`te.project_id::text`,
-        // Whitelisted rather than interpolated: groupBy arrives from the query
-        // string and must never reach SQL as text.
-        }[query.groupBy ?? 'project'] ?? Prisma.sql`te.project_id::text`;
+        const groupExpr =
+            {
+                user: Prisma.sql`te.user_id::text`,
+                task: Prisma.sql`te.task_id::text`,
+                day: Prisma.sql`te.business_date::text`,
+                project: Prisma.sql`te.project_id::text`,
+                // Whitelisted rather than interpolated: groupBy arrives from the query
+                // string and must never reach SQL as text.
+            }[query.groupBy ?? 'project'] ?? Prisma.sql`te.project_id::text`;
 
         const filters = [
             Prisma.sql`te.workspace_id = ${workspaceId}::uuid`,
@@ -631,13 +708,15 @@ export class TimeTrackingService {
 
         // GROUPING SETS returns the buckets and the grand total in one trip,
         // so the totals cannot disagree with the rows beneath them.
-        const rows = await this.prisma.$queryRaw<Array<{
-            group_key: string | null;
-            minutes: bigint | null;
-            billable_minutes: bigint | null;
-            entry_count: bigint;
-            is_total: number;
-        }>>`
+        const rows = await this.prisma.$queryRaw<
+            Array<{
+                group_key: string | null;
+                minutes: bigint | null;
+                billable_minutes: bigint | null;
+                entry_count: bigint;
+                is_total: number;
+            }>
+        >`
             SELECT ${groupExpr}                                              AS group_key,
                    SUM(te.duration_minutes)                                  AS minutes,
                    SUM(te.duration_minutes) FILTER (WHERE te.billable)       AS billable_minutes,
@@ -699,10 +778,9 @@ export class TimeTrackingService {
                 where: { id: { in: ids } },
                 select: { id: true, firstName: true, lastName: true },
             });
-            return new Map(users.map((user) => [
-                user.id,
-                `${user.firstName} ${user.lastName}`.trim(),
-            ]));
+            return new Map(
+                users.map((user) => [user.id, `${user.firstName} ${user.lastName}`.trim()]),
+            );
         }
         if (groupBy === 'task') {
             const tasks = await this.prisma.task.findMany({
@@ -720,15 +798,24 @@ export class TimeTrackingService {
 
     async deleteTimeEntry(entryId: string, workspaceId: string, userId: string) {
         const entry = await this.assertCanModifyEntry(entryId, workspaceId, userId);
-        if ((entry as any).isLocked && entry.userId === userId
-            && !(await this.can(workspaceId, userId, WorkspacePermission.EDIT_OTHERS_TIME))) {
+        if (
+            (entry as any).isLocked &&
+            entry.userId === userId &&
+            !(await this.can(workspaceId, userId, WorkspacePermission.EDIT_OTHERS_TIME))
+        ) {
             throw new AppError('This time entry is locked', 400, 'TIME_ENTRY_LOCKED');
         }
 
         await this.prisma.$transaction(async (tx) => {
             await tx.timeEntry.delete({ where: { id: entryId } });
             await tx.auditLog.create({
-                data: { userId, workspaceId, action: AuditAction.TIME_ENTRY_DELETED, resource: 'time_entry', resourceId: entryId },
+                data: {
+                    userId,
+                    workspaceId,
+                    action: AuditAction.TIME_ENTRY_DELETED,
+                    resource: 'time_entry',
+                    resourceId: entryId,
+                },
             });
         });
     }
@@ -739,9 +826,15 @@ export class TimeTrackingService {
         return this.getWorkspaceAttendancePolicy(workspaceId);
     }
 
-    async updateAttendanceSettings(workspaceId: string, userId: string, dto: AttendanceSettingsDto) {
+    async updateAttendanceSettings(
+        workspaceId: string,
+        userId: string,
+        dto: AttendanceSettingsDto,
+    ) {
         await this.assertCan(
-            workspaceId, userId, WorkspacePermission.MANAGE_ATTENDANCE,
+            workspaceId,
+            userId,
+            WorkspacePermission.MANAGE_ATTENDANCE,
             'You cannot change attendance settings in this workspace',
         );
 
@@ -752,10 +845,18 @@ export class TimeTrackingService {
 
         // Build time-window patch (always partial — admin can update independently of location)
         const timeWindowPatch = {
-            ...(dto.attendanceClockInStart !== undefined && { attendanceClockInStart: dto.attendanceClockInStart }),
-            ...(dto.attendanceClockInEnd !== undefined && { attendanceClockInEnd: dto.attendanceClockInEnd }),
-            ...(dto.attendanceClockOutStart !== undefined && { attendanceClockOutStart: dto.attendanceClockOutStart }),
-            ...(dto.enforceClockWindows !== undefined && { enforceClockWindows: dto.enforceClockWindows }),
+            ...(dto.attendanceClockInStart !== undefined && {
+                attendanceClockInStart: dto.attendanceClockInStart,
+            }),
+            ...(dto.attendanceClockInEnd !== undefined && {
+                attendanceClockInEnd: dto.attendanceClockInEnd,
+            }),
+            ...(dto.attendanceClockOutStart !== undefined && {
+                attendanceClockOutStart: dto.attendanceClockOutStart,
+            }),
+            ...(dto.enforceClockWindows !== undefined && {
+                enforceClockWindows: dto.enforceClockWindows,
+            }),
             ...(dto.timezone !== undefined && { timezone: dto.timezone }),
         };
 
@@ -763,27 +864,27 @@ export class TimeTrackingService {
             where: { id: workspaceId },
             data: cleared
                 ? {
-                    attendanceLocationName: dto.attendanceLocationName ?? null,
-                    attendanceLatitude: null,
-                    attendanceLongitude: null,
-                    attendanceRadiusMeters: null,
-                    ...timeWindowPatch,
-                }
+                      attendanceLocationName: dto.attendanceLocationName ?? null,
+                      attendanceLatitude: null,
+                      attendanceLongitude: null,
+                      attendanceRadiusMeters: null,
+                      ...timeWindowPatch,
+                  }
                 : {
-                    ...(dto.attendanceLocationName !== undefined && {
-                        attendanceLocationName: dto.attendanceLocationName,
-                    }),
-                    ...(dto.attendanceLatitude !== undefined && {
-                        attendanceLatitude: dto.attendanceLatitude,
-                    }),
-                    ...(dto.attendanceLongitude !== undefined && {
-                        attendanceLongitude: dto.attendanceLongitude,
-                    }),
-                    ...(dto.attendanceRadiusMeters !== undefined && {
-                        attendanceRadiusMeters: dto.attendanceRadiusMeters,
-                    }),
-                    ...timeWindowPatch,
-                },
+                      ...(dto.attendanceLocationName !== undefined && {
+                          attendanceLocationName: dto.attendanceLocationName,
+                      }),
+                      ...(dto.attendanceLatitude !== undefined && {
+                          attendanceLatitude: dto.attendanceLatitude,
+                      }),
+                      ...(dto.attendanceLongitude !== undefined && {
+                          attendanceLongitude: dto.attendanceLongitude,
+                      }),
+                      ...(dto.attendanceRadiusMeters !== undefined && {
+                          attendanceRadiusMeters: dto.attendanceRadiusMeters,
+                      }),
+                      ...timeWindowPatch,
+                  },
             select: {
                 id: true,
                 attendanceLocationName: true,
@@ -815,7 +916,6 @@ export class TimeTrackingService {
         return updated;
     }
 
-
     // ─── Timer ────────────────────────────────────────────────
     async startTimer(workspaceId: string, userId: string, dto: StartTimerDto) {
         await this.assertWorkspaceMember(workspaceId, userId);
@@ -835,6 +935,10 @@ export class TimeTrackingService {
         // what actually serializes two concurrent starts.
         try {
             const entry = await this.prisma.$transaction(async (tx) => {
+                await tx.$queryRaw`SELECT id FROM workspaces WHERE id = ${workspaceId}::uuid FOR SHARE`;
+                await tx.$queryRaw`SELECT id FROM workspace_members WHERE workspace_id = ${workspaceId}::uuid AND user_id = ${userId}::uuid FOR SHARE`;
+                if (!(await resolveWorkspaceRole(tx, workspaceId, userId)))
+                    throw new AuthorizationError('Workspace access ended.');
                 const active = await tx.timeEntry.findFirst({
                     where: { userId, workspaceId, endTime: null, source: TimeEntrySource.TIMER },
                 });
@@ -864,7 +968,12 @@ export class TimeTrackingService {
                         action: AuditAction.TIME_ENTRY_CREATED,
                         resource: 'time_entry',
                         resourceId: created.id,
-                        details: { taskId, projectId, source: TimeEntrySource.TIMER, timerAction: 'start' } as any,
+                        details: {
+                            taskId,
+                            projectId,
+                            source: TimeEntrySource.TIMER,
+                            timerAction: 'start',
+                        } as any,
                     },
                 });
                 return created;
@@ -897,7 +1006,9 @@ export class TimeTrackingService {
             active.id,
         );
         if (overlap) {
-            throw new ConflictError('This timer overlaps with an existing time entry. Edit the overlapping entry first.');
+            throw new ConflictError(
+                'This timer overlaps with an existing time entry. Edit the overlapping entry first.',
+            );
         }
 
         const updated = await this.prisma.$transaction(async (tx) => {
@@ -958,7 +1069,13 @@ export class TimeTrackingService {
         const at = new Date();
 
         const businessDate = clock.businessDate(at);
-        const schedule = await resolveSchedule(this.prisma, workspaceId, userId, businessDate, clock);
+        const schedule = await resolveSchedule(
+            this.prisma,
+            workspaceId,
+            userId,
+            businessDate,
+            clock,
+        );
 
         this.assertClockInWindow(policy, clock, at, schedule);
         const minutesLate = this.lateMinutes(at, schedule);
@@ -1004,6 +1121,10 @@ export class TimeTrackingService {
 
         try {
             return await this.prisma.$transaction(async (tx) => {
+                await tx.$queryRaw`SELECT id FROM workspaces WHERE id = ${workspaceId}::uuid FOR SHARE`;
+                await tx.$queryRaw`SELECT id FROM workspace_members WHERE workspace_id = ${workspaceId}::uuid AND user_id = ${userId}::uuid FOR SHARE`;
+                if (!(await resolveWorkspaceRole(tx, workspaceId, userId)))
+                    throw new AuthorizationError('Workspace access ended.');
                 const session = await tx.workSession.create({
                     data: {
                         userId,
@@ -1039,13 +1160,15 @@ export class TimeTrackingService {
                 // waived flag is never resurrected.
                 if (minutesLate > 0 && flagsEnabled) {
                     await tx.attendanceFlag.createMany({
-                        data: [{
-                            workspaceId,
-                            userId,
-                            businessDate: toDateColumn(businessDate),
-                            type: AttendanceFlagType.LATE_IN,
-                            minutes: minutesLate,
-                        }],
+                        data: [
+                            {
+                                workspaceId,
+                                userId,
+                                businessDate: toDateColumn(businessDate),
+                                type: AttendanceFlagType.LATE_IN,
+                                minutes: minutesLate,
+                            },
+                        ],
                         skipDuplicates: true,
                     });
                 }
@@ -1119,10 +1242,18 @@ export class TimeTrackingService {
         const totalMinutes = computeMinutes(session.clockIn, clockOut);
         const businessDate = clock.localDate(session.businessDate);
         const schedule = await resolveSchedule(
-            this.prisma, workspaceId, userId, businessDate, clock,
+            this.prisma,
+            workspaceId,
+            userId,
+            businessDate,
+            clock,
         );
         const { minutesEarly } = this.evaluateEarlyClockOut(
-            policy, clock, clockOut, session.businessDate, schedule,
+            policy,
+            clock,
+            clockOut,
+            session.businessDate,
+            schedule,
         );
 
         // Overtime is two numbers, not one. `raw` is always measured — a person
@@ -1130,9 +1261,10 @@ export class TimeTrackingService {
         // nobody can settle — while `counted` is what totals and pay use, and
         // is zero unless the workspace tracks overtime.
         const scheduledEnd = session.scheduledEndUtc ?? schedule.endUtc;
-        const rawOvertimeMinutes = scheduledEnd && clockOut > scheduledEnd
-            ? WorkspaceClock.minutesBetween(scheduledEnd, clockOut)
-            : 0;
+        const rawOvertimeMinutes =
+            scheduledEnd && clockOut > scheduledEnd
+                ? WorkspaceClock.minutesBetween(scheduledEnd, clockOut)
+                : 0;
         const settings = await this.prisma.attendanceSettings.findUnique({
             where: { workspaceId },
             select: { overtimeTrackingEnabled: true, flagsEnabled: true },
@@ -1142,7 +1274,10 @@ export class TimeTrackingService {
 
         return this.prisma.$transaction(async (tx) => {
             const { breakMinutes } = await this.presenceService.closeIntervals(
-                tx, session.id, clockOut, schedule.breakPaid,
+                tx,
+                session.id,
+                clockOut,
+                schedule.breakPaid,
             );
 
             // Conditional on still being open, so a concurrent auto-close or
@@ -1242,16 +1377,30 @@ export class TimeTrackingService {
         const totalMinutes = computeMinutes(open.clockIn, clockOut);
 
         return this.prisma.$transaction(async (tx) => {
-            // Break minutes are not netted off here: this path exists to
-            // unstick somebody, and the schedule that applied may belong to a
-            // workspace they can no longer read. The rollup recomputes it.
-            await this.presenceService.closeIntervals(tx, open.id, clockOut, true);
+            await tx.$queryRaw`SELECT id FROM work_sessions WHERE id = ${open.id}::uuid FOR UPDATE`;
+            const current = await tx.workSession.findUniqueOrThrow({ where: { id: open.id } });
+            if (current.clockOut) throw new ConflictError('This session was already closed.');
+            const clock = await clockFor(tx, open.workspaceId);
+            const schedule = await resolveSchedule(
+                tx,
+                open.workspaceId,
+                userId,
+                clock.localDate(open.businessDate),
+                clock,
+            );
+            const { breakMinutes } = await this.presenceService.closeIntervals(
+                tx,
+                open.id,
+                clockOut,
+                schedule.breakPaid,
+            );
             const claimed = await tx.workSession.updateMany({
                 where: { id: open.id, clockOut: null },
                 data: {
                     clockOut,
                     totalMinutes,
-                    workedMinutes: totalMinutes,
+                    breakMinutes,
+                    workedMinutes: Math.max(0, totalMinutes - breakMinutes),
                     status: WorkSessionStatus.CLOSED,
                     // Required by work_sessions_presence_matches_state.
                     presenceStatus: null,
@@ -1279,7 +1428,9 @@ export class TimeTrackingService {
     async createWorkSession(workspaceId: string, userId: string, dto: CreateWorkSessionDto) {
         // Writing attendance under someone else's name.
         await this.assertCan(
-            workspaceId, userId, WorkspacePermission.LOG_TIME_ON_BEHALF,
+            workspaceId,
+            userId,
+            WorkspacePermission.LOG_TIME_ON_BEHALF,
             'You cannot record attendance for other people in this workspace',
         );
         await this.assertUserInWorkspace(workspaceId, dto.userId);
@@ -1344,11 +1495,14 @@ export class TimeTrackingService {
         dto: UpdateWorkSessionDto,
     ) {
         await this.assertCan(
-            workspaceId, userId, WorkspacePermission.EDIT_OTHERS_TIME,
+            workspaceId,
+            userId,
+            WorkspacePermission.EDIT_OTHERS_TIME,
             'You cannot adjust attendance for other people in this workspace',
         );
         const existing = await this.prisma.workSession.findUnique({ where: { id: sessionId } });
-        if (!existing || existing.workspaceId !== workspaceId) throw new NotFoundError('Work session');
+        if (!existing || existing.workspaceId !== workspaceId)
+            throw new NotFoundError('Work session');
 
         const targetUserId = dto.userId ?? existing.userId;
         await this.assertUserInWorkspace(workspaceId, targetUserId);
@@ -1356,7 +1510,11 @@ export class TimeTrackingService {
         const clockIn = dto.clockIn ? new Date(dto.clockIn) : existing.clockIn;
         const clockOut = dto.clockOut ? new Date(dto.clockOut) : existing.clockOut;
         if (!clockOut) {
-            throw new AppError('Adjusted work sessions must include clockOut', 400, 'INVALID_WORK_SESSION_RANGE');
+            throw new AppError(
+                'Adjusted work sessions must include clockOut',
+                400,
+                'INVALID_WORK_SESSION_RANGE',
+            );
         }
         if (clockOut <= clockIn) {
             throw new AppError('clockOut must be after clockIn', 400, 'INVALID_WORK_SESSION_RANGE');
@@ -1379,21 +1537,41 @@ export class TimeTrackingService {
                     // requires status to say so. An already-closed session keeps
                     // its own provenance; the adjustment is recorded separately
                     // in adjustedById/adjustmentReason.
-                    status: existing.status === WorkSessionStatus.OPEN
-                        ? WorkSessionStatus.ADMIN_CLOSED
-                        : existing.status,
+                    status:
+                        existing.status === WorkSessionStatus.OPEN
+                            ? WorkSessionStatus.ADMIN_CLOSED
+                            : existing.status,
                     // An adjustment always supplies a clockOut, so presence must
                     // go with it — see work_sessions_presence_matches_state.
                     presenceStatus: null,
                     totalMinutes,
                     workedMinutes: totalMinutes,
-                    description: dto.description !== undefined ? dto.description : existing.description,
-                    clockInLatitude: dto.clockInLatitude !== undefined ? dto.clockInLatitude : existing.clockInLatitude,
-                    clockInLongitude: dto.clockInLongitude !== undefined ? dto.clockInLongitude : existing.clockInLongitude,
-                    clockInLocationLabel: dto.clockInLocationLabel !== undefined ? dto.clockInLocationLabel : existing.clockInLocationLabel,
-                    clockOutLatitude: dto.clockOutLatitude !== undefined ? dto.clockOutLatitude : existing.clockOutLatitude,
-                    clockOutLongitude: dto.clockOutLongitude !== undefined ? dto.clockOutLongitude : existing.clockOutLongitude,
-                    clockOutLocationLabel: dto.clockOutLocationLabel !== undefined ? dto.clockOutLocationLabel : existing.clockOutLocationLabel,
+                    description:
+                        dto.description !== undefined ? dto.description : existing.description,
+                    clockInLatitude:
+                        dto.clockInLatitude !== undefined
+                            ? dto.clockInLatitude
+                            : existing.clockInLatitude,
+                    clockInLongitude:
+                        dto.clockInLongitude !== undefined
+                            ? dto.clockInLongitude
+                            : existing.clockInLongitude,
+                    clockInLocationLabel:
+                        dto.clockInLocationLabel !== undefined
+                            ? dto.clockInLocationLabel
+                            : existing.clockInLocationLabel,
+                    clockOutLatitude:
+                        dto.clockOutLatitude !== undefined
+                            ? dto.clockOutLatitude
+                            : existing.clockOutLatitude,
+                    clockOutLongitude:
+                        dto.clockOutLongitude !== undefined
+                            ? dto.clockOutLongitude
+                            : existing.clockOutLongitude,
+                    clockOutLocationLabel:
+                        dto.clockOutLocationLabel !== undefined
+                            ? dto.clockOutLocationLabel
+                            : existing.clockOutLocationLabel,
                     adjustedById: userId,
                     adjustedAt: new Date(),
                     adjustmentReason: dto.adjustmentReason,

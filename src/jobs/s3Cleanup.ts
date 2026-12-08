@@ -14,9 +14,7 @@ import { minioBreaker } from '../config/breakers';
  */
 @injectable()
 export class MinioCleanupJob {
-    constructor(
-        @inject('PrismaClient') private prisma: PrismaClient,
-    ) { }
+    constructor(@inject('PrismaClient') private prisma: PrismaClient) {}
 
     /**
      * Find and delete MinIO objects that have no corresponding Attachment row.
@@ -35,7 +33,13 @@ export class MinioCleanupJob {
             const BATCH_SIZE = 100;
 
             for await (const item of objectsStream) {
-                if (item.name) {
+                // Uploads create their object before their DB transaction commits.
+                // Give in-flight writes and retry leases time to finish.
+                if (
+                    item.name &&
+                    item.lastModified &&
+                    item.lastModified.getTime() < Date.now() - 24 * 60 * 60 * 1000
+                ) {
                     batch.push(item.name);
                 }
 
@@ -82,7 +86,7 @@ export class MinioCleanupJob {
             try {
                 const client = getMinioClient();
                 await minioBreaker.execute(() =>
-                    client.removeObject(config.MINIO_BUCKET, objectName)
+                    client.removeObject(config.MINIO_BUCKET, objectName),
                 );
                 deleted++;
             } catch (err) {

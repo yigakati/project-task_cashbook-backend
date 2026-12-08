@@ -26,13 +26,13 @@ export class FilesService {
     constructor(
         @inject('PrismaClient') private prisma: PrismaClient,
         private storageService: StorageService,
-    ) { }
+    ) {}
 
     async uploadAttachment(
         cashbookId: string,
         entryId: string,
         userId: string,
-        file: Express.Multer.File
+        file: Express.Multer.File,
     ) {
         // Verify entry belongs to cashbook and isn't deleted
         const entry = await this.prisma.entry.findUnique({
@@ -45,7 +45,12 @@ export class FilesService {
             throw new NotFoundError('Entry');
         }
 
-        return this.storeAttachment(entry.cashbook.workspaceId, { entryId, cashbookId }, userId, file);
+        return this.storeAttachment(
+            entry.cashbook.workspaceId,
+            { entryId, cashbookId },
+            userId,
+            file,
+        );
     }
 
     /**
@@ -147,9 +152,9 @@ export class FilesService {
 
     async getAttachments(entryId: string) {
         return this.prisma.attachment.findMany({
-            where: { 
+            where: {
                 entryId,
-                isDeleted: false // Ensure we don't fetch soft-deleted attachments
+                isDeleted: false, // Ensure we don't fetch soft-deleted attachments
             },
             orderBy: { createdAt: 'desc' },
         });
@@ -158,17 +163,17 @@ export class FilesService {
     /**
      * Generates a 15-minute Presigned URL for direct secure access from MinIO.
      */
-    async getPresignedUrl(attachmentId: string) {
-        const attachment = await this.prisma.attachment.findUnique({
-            where: { id: attachmentId },
+    async getPresignedUrl(attachmentId: string, cashbookId: string) {
+        // The route authorizes this cashbook. An attachment ID alone must
+        // never grant access to a different book or another kind of document.
+        const attachment = await this.prisma.attachment.findFirst({
+            where: { id: attachmentId, cashbookId, isDeleted: false, workerAssetId: null },
         });
 
-        if (!attachment || attachment.isDeleted) {
+        if (!attachment) {
             throw new NotFoundError('Attachment');
         }
 
-        // We will add generatePresignedUrl to the StorageService next.
-        // 900 seconds = 15 minutes.
         const url = await this.storageService.generatePresignedUrl(attachment.s3Key, 900);
 
         return {
@@ -183,25 +188,19 @@ export class FilesService {
      * Soft-deletes the attachment to maintain financial audit trails.
      * The actual file remains safely in MinIO.
      */
-    async deleteAttachment(attachmentId: string, userId: string) {
-        const attachment = await this.prisma.attachment.findUnique({
-            where: { id: attachmentId },
-        });
-
-        if (!attachment || attachment.isDeleted) {
-            throw new NotFoundError('Attachment');
-        }
-
-        // Soft delete the record in the database
-        await this.prisma.attachment.update({
-            where: { id: attachmentId },
+    async deleteAttachment(attachmentId: string, cashbookId: string, userId: string) {
+        const updated = await this.prisma.attachment.updateMany({
+            where: { id: attachmentId, cashbookId, isDeleted: false, workerAssetId: null },
             data: {
                 isDeleted: true,
                 deletedAt: new Date(),
-                // Optionally track who deleted it if you add a deletedById field to your schema
             },
         });
-        
-        logger.info('Attachment soft-deleted', { attachmentId, userId, objectName: attachment.s3Key });
+
+        if (updated.count === 0) {
+            throw new NotFoundError('Attachment');
+        }
+
+        logger.info('Attachment soft-deleted', { attachmentId, cashbookId, userId });
     }
 }

@@ -176,6 +176,16 @@ export class AccountDeletionService {
             FROM cashbooks c JOIN entries e ON e.cashbook_id = c.id
             WHERE c.workspace_id = ANY(${purge.map((w) => w.id)}::uuid[])
             GROUP BY c.workspace_id`;
+        const holds = await db.workforceSettings.findMany({
+            where: { workspaceId: { in: purge.map((w) => w.id) }, legalHold: true },
+            select: { workspaceId: true },
+        });
+        if (holds.length)
+            blockers.push({
+                code: 'WORKFORCE_LEGAL_HOLD',
+                message:
+                    'Resolve workforce legal holds and export required records before deleting the affected business.',
+            });
         const entriesBy = new Map(entryCounts.map((r) => [r.workspace_id, Number(r.n)]));
 
         return {
@@ -698,6 +708,14 @@ export class AccountDeletionService {
                         sessionsEnded: 0,
                     };
 
+                    await tx.workerDocumentShare.updateMany({
+                        where: { userId: user.id, revokedAt: null },
+                        data: { revokedAt: new Date() },
+                    });
+                    await tx.workerLinkInvitation.updateMany({
+                        where: { worker: { userId: user.id }, revokedAt: null },
+                        data: { revokedAt: new Date() },
+                    });
                     // The ledger is append-only; purging a whole workspace is the
                     // one sanctioned exception, scoped to this transaction.
                     await tx.$executeRawUnsafe(`SET LOCAL app.allow_ledger_maintenance = 'on'`);
@@ -893,6 +911,10 @@ export class AccountDeletionService {
                 });
                 // Signed out everywhere at once: if this was not them, whoever
                 // else had a session loses it now rather than in two weeks.
+                await tx.workerDocumentShare.updateMany({
+                    where: { userId: user.id, revokedAt: null },
+                    data: { revokedAt: new Date() },
+                });
                 await tx.refreshToken.updateMany({
                     where: { userId: user.id, isRevoked: false },
                     data: { isRevoked: true },
@@ -1214,6 +1236,13 @@ const STILL_REFERENCED = new Set(['23503', '23001']);
  * final delete loudly, rolling back the whole deletion for a retry.
  */
 export async function purgeWorkspace(tx: Prisma.TransactionClient, workspaceId: string) {
+    const workforce = await tx.workforceSettings.findUnique({ where: { workspaceId } });
+    if (workforce?.legalHold)
+        throw new AppError(
+            'Workforce records are on legal hold. Resolve the hold and export retained documents before workspace deletion.',
+            409,
+            'WORKFORCE_LEGAL_HOLD',
+        );
     await tx.$executeRaw`
         DELETE FROM peer_link_settlements
         WHERE entry_id IN (

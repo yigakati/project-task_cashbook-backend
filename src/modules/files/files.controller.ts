@@ -7,7 +7,7 @@ import { AppError } from '../../core/errors/AppError';
 
 @injectable()
 export class FilesController {
-    constructor(private filesService: FilesService) { }
+    constructor(private filesService: FilesService) {}
 
     async upload(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
@@ -19,7 +19,7 @@ export class FilesController {
                 req.params.cashbookId as string,
                 req.params.entryId as string,
                 req.user.userId,
-                req.file
+                req.file,
             );
 
             res.status(StatusCodes.CREATED).json({
@@ -34,7 +34,9 @@ export class FilesController {
 
     async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
-            const attachments = await this.filesService.getAttachments(req.params.entryId as string);
+            const attachments = await this.filesService.getAttachments(
+                req.params.entryId as string,
+            );
 
             res.status(StatusCodes.OK).json({
                 success: true,
@@ -53,13 +55,14 @@ export class FilesController {
     async getFileUrl(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
             const fileData = await this.filesService.getPresignedUrl(
-                req.params.attachmentId as string
+                req.params.attachmentId as string,
+                req.params.cashbookId as string,
             );
 
             res.status(StatusCodes.OK).json({
                 success: true,
                 message: 'File URL generated successfully',
-                data: fileData, 
+                data: fileData,
             });
         } catch (error) {
             next(error);
@@ -68,7 +71,11 @@ export class FilesController {
 
     async delete(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
-            await this.filesService.deleteAttachment(req.params.attachmentId as string, req.user.userId);
+            await this.filesService.deleteAttachment(
+                req.params.attachmentId as string,
+                req.params.cashbookId as string,
+                req.user.userId,
+            );
 
             res.status(StatusCodes.OK).json({
                 success: true,
