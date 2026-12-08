@@ -10,6 +10,14 @@
 import { WorkspaceRole } from './index';
 
 export enum WorkspacePermission {
+    VIEW_WORKER_RECORDS = 'VIEW_WORKER_RECORDS',
+    MANAGE_WORKER_RECORDS = 'MANAGE_WORKER_RECORDS',
+    VIEW_WORKER_CONTRACTS = 'VIEW_WORKER_CONTRACTS',
+    MANAGE_WORKER_CONTRACTS = 'MANAGE_WORKER_CONTRACTS',
+    ISSUE_WORKER_DOCUMENTS = 'ISSUE_WORKER_DOCUMENTS',
+    REVOKE_WORKER_DOCUMENTS = 'REVOKE_WORKER_DOCUMENTS',
+    MANAGE_WORKFORCE_SETTINGS = 'MANAGE_WORKFORCE_SETTINGS',
+
     // ─── Workspace itself ───
     VIEW_WORKSPACE = 'VIEW_WORKSPACE',
     UPDATE_WORKSPACE = 'UPDATE_WORKSPACE',
@@ -243,6 +251,14 @@ export const WORKSPACE_PERMISSION_MATRIX: Record<WorkspaceRole, Set<WorkspacePer
     [WorkspaceRole.OWNER]: new Set(Object.values(WorkspacePermission)),
 
     [WorkspaceRole.ADMIN]: new Set([
+        P.VIEW_WORKER_RECORDS,
+        P.MANAGE_WORKER_RECORDS,
+        P.VIEW_WORKER_CONTRACTS,
+        P.MANAGE_WORKER_CONTRACTS,
+        P.ISSUE_WORKER_DOCUMENTS,
+        P.REVOKE_WORKER_DOCUMENTS,
+        P.MANAGE_WORKFORCE_SETTINGS,
+
         ...COLLABORATION,
         ...ACCOUNTING,
         ...PROJECT_DELIVERY,
@@ -319,6 +335,13 @@ export const WORKSPACE_PERMISSION_MATRIX: Record<WorkspaceRole, Set<WorkspacePer
      * an existing admin by "assigning" them a lower one either.
      */
     [WorkspaceRole.HR]: new Set([
+        P.VIEW_WORKER_RECORDS,
+        P.MANAGE_WORKER_RECORDS,
+        P.VIEW_WORKER_CONTRACTS,
+        P.MANAGE_WORKER_CONTRACTS,
+        P.ISSUE_WORKER_DOCUMENTS,
+        P.REVOKE_WORKER_DOCUMENTS,
+
         ...COLLABORATION,
         ...PEOPLE_OPS,
         P.MANAGE_MEMBERS,

@@ -10,6 +10,8 @@ datasource db {
 // ─── User ──────────────────────────────────────────────
 
 model User {
+  workerProfiles WorkerProfile[]
+
   id            String       @id @default(uuid()) @db.Uuid
   email         String       @unique
   passwordHash  String?      @map("password_hash")
@@ -210,6 +212,9 @@ model LoginHistory {
 // ─── Workspace ─────────────────────────────────────────
 
 model Workspace {
+  workerProfiles    WorkerProfile[]
+  workforceSettings WorkforceSettings?
+
   id                      String                 @id @default(uuid()) @db.Uuid
   name                    String
   type                    WorkspaceType
@@ -1194,6 +1199,9 @@ model PaymentMode {
 /// delete stay a single code path: two file stacks is how a delete ends up
 /// removing the row on one side and orphaning the object on the other.
 model Attachment {
+  workerAssetId String?      @unique @map("worker_asset_id") @db.Uuid
+  workerAsset   WorkerAsset? @relation(fields: [workerAssetId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
   id             String    @id @default(uuid()) @db.Uuid
   cashbookId     String?   @map("cashbook_id") @db.Uuid
   entryId        String?   @map("entry_id") @db.Uuid
@@ -1222,6 +1230,7 @@ model Attachment {
   housingUnitId String?           @map("housing_unit_id") @db.Uuid
   housingUnit   HousingUnit?      @relation(fields: [housingUnitId], references: [id], onDelete: Cascade)
 
+  @@unique([workerAssetId, workspaceId])
   @@index([cashbookId])
   @@index([entryId])
   @@index([taskId])
@@ -3145,6 +3154,7 @@ model WorkSession {
 // ─── Notifications ──────────────────────────────────────
 
 enum NotificationType {
+  WORKFORCE_UPDATED
   HOUSING_INVITATION
   HOUSING_UPDATED
   RENT_DUE
@@ -3187,6 +3197,7 @@ enum NotificationType {
 /// What a notification points at, so it can link to something other than a task
 /// without adding a nullable foreign key per entity type.
 enum NotificationEntityType {
+  WORKFORCE
   HOUSING_TENANCY
   RENTAL_ISSUE
   TASK
@@ -4484,4 +4495,285 @@ model RentalIssueMessage {
 
   @@index([issueId, createdAt])
   @@map("rental_issue_messages")
+}
+
+// Employment records deliberately survive WorkspaceMember removal.
+model WorkerProfile {
+  id                String                 @id @default(uuid()) @db.Uuid
+  workspaceId       String                 @map("workspace_id") @db.Uuid
+  userId            String?                @map("user_id") @db.Uuid
+  name              String
+  email             String?
+  address           String?
+  employeeNumber    String?                @map("employee_number")
+  employeeNumberKey String?                @map("employee_number_key")
+  version           Int                    @default(1)
+  createdAt         DateTime               @default(now()) @map("created_at")
+  updatedAt         DateTime               @updatedAt @map("updated_at")
+  workspace         Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user              User?                  @relation(fields: [userId], references: [id], onDelete: SetNull)
+  engagements       WorkerEngagement[]
+  links             WorkerLinkInvitation[]
+  assets            WorkerAsset[]
+
+  @@unique([id, workspaceId])
+  @@unique([workspaceId, employeeNumberKey])
+  @@unique([workspaceId, userId])
+  @@index([workspaceId, name])
+  @@map("worker_profiles")
+}
+
+model WorkerLinkInvitation {
+  id          String        @id @default(uuid()) @db.Uuid
+  workspaceId String        @map("workspace_id") @db.Uuid
+  workerId    String        @map("worker_id") @db.Uuid
+  email       String
+  tokenHash   String        @unique @map("token_hash")
+  expiresAt   DateTime      @map("expires_at")
+  acceptedAt  DateTime?     @map("accepted_at")
+  revokedAt   DateTime?     @map("revoked_at")
+  createdAt   DateTime      @default(now()) @map("created_at")
+  worker      WorkerProfile @relation(fields: [workerId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
+  @@index([workerId])
+  @@map("worker_link_invitations")
+}
+
+model WorkerEngagement {
+  id                String                  @id @default(uuid()) @db.Uuid
+  workspaceId       String                  @map("workspace_id") @db.Uuid
+  workerId          String                  @map("worker_id") @db.Uuid
+  kind              String
+  country           String
+  region            String?
+  legalEmployer     String                  @map("legal_employer")
+  startDate         DateTime?               @map("start_date") @db.Date
+  expectedEndDate   DateTime?               @map("expected_end_date") @db.Date
+  endDate           DateTime?               @map("end_date") @db.Date
+  continuousFrom    DateTime?               @map("continuous_from") @db.Date
+  endReason         String?                 @map("end_reason")
+  attendanceTracked Boolean                 @default(false) @map("attendance_tracked")
+  version           Int                     @default(1)
+  createdAt         DateTime                @default(now()) @map("created_at")
+  worker            WorkerProfile           @relation(fields: [workerId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  positions         WorkerPosition[]
+  contracts         WorkerContract[]
+  documents         WorkerDocument[]
+  requests          WorkerDocumentRequest[]
+
+  @@unique([id, workspaceId])
+  @@index([workerId, startDate])
+  @@map("worker_engagements")
+}
+
+model WorkerPosition {
+  id            String           @id @default(uuid()) @db.Uuid
+  workspaceId   String           @map("workspace_id") @db.Uuid
+  engagementId  String           @map("engagement_id") @db.Uuid
+  title         String
+  department    String?
+  location      String
+  effectiveFrom DateTime?        @map("effective_from") @db.Date
+  engagement    WorkerEngagement @relation(fields: [engagementId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
+  @@unique([engagementId, effectiveFrom])
+  @@map("worker_positions")
+}
+
+model WorkerContract {
+  id           String                   @id @default(uuid()) @db.Uuid
+  workspaceId  String                   @map("workspace_id") @db.Uuid
+  engagementId String                   @map("engagement_id") @db.Uuid
+  title        String
+  version      Int                      @default(1)
+  createdAt    DateTime                 @default(now()) @map("created_at")
+  engagement   WorkerEngagement         @relation(fields: [engagementId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  revisions    WorkerContractRevision[]
+
+  @@unique([id, workspaceId])
+  @@index([engagementId])
+  @@map("worker_contracts")
+}
+
+model WorkerContractRevision {
+  issuedPdfAssetId String?      @map("issued_pdf_asset_id") @db.Uuid
+  issuedPdfAsset   WorkerAsset? @relation("IssuedContract", fields: [issuedPdfAssetId, workspaceId], references: [id, workspaceId])
+  issuerSnapshot   Json?        @map("issuer_snapshot")
+  expiresOn        DateTime?    @map("expires_on") @db.Date
+
+  id              String                      @id @default(uuid()) @db.Uuid
+  workspaceId     String                      @map("workspace_id") @db.Uuid
+  contractId      String                      @map("contract_id") @db.Uuid
+  number          Int
+  status          String                      @default("DRAFT")
+  language        String
+  content         Json
+  contentHash     String                      @map("content_hash")
+  originalAssetId String?                     @map("original_asset_id") @db.Uuid
+  issuedAt        DateTime?                   @map("issued_at")
+  createdById     String                      @map("created_by_id") @db.Uuid
+  version         Int                         @default(1)
+  createdAt       DateTime                    @default(now()) @map("created_at")
+  contract        WorkerContract              @relation(fields: [contractId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  originalAsset   WorkerAsset?                @relation("ContractOriginal", fields: [originalAssetId, workspaceId], references: [id, workspaceId])
+  evidence        ContractSignatureEvidence[]
+  acknowledgement ContractAcknowledgement?
+
+  @@unique([id, workspaceId])
+  @@unique([contractId, number])
+  @@map("worker_contract_revisions")
+}
+
+model ContractSignatureEvidence {
+  id           String                 @id @default(uuid()) @db.Uuid
+  workspaceId  String                 @map("workspace_id") @db.Uuid
+  revisionId   String                 @map("revision_id") @db.Uuid
+  assetId      String                 @map("asset_id") @db.Uuid
+  signedOn     DateTime               @map("signed_on") @db.Date
+  source       String
+  recordedById String                 @map("recorded_by_id") @db.Uuid
+  createdAt    DateTime               @default(now()) @map("created_at")
+  revision     WorkerContractRevision @relation(fields: [revisionId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  asset        WorkerAsset            @relation(fields: [assetId, workspaceId], references: [id, workspaceId])
+
+  @@unique([revisionId, assetId])
+  @@map("contract_signature_evidence")
+}
+
+model ContractAcknowledgement {
+  id          String                 @id @default(uuid()) @db.Uuid
+  workspaceId String                 @map("workspace_id") @db.Uuid
+  revisionId  String                 @unique @map("revision_id") @db.Uuid
+  userId      String                 @map("user_id") @db.Uuid
+  decision    String
+  wording     String
+  createdAt   DateTime               @default(now()) @map("created_at")
+  revision    WorkerContractRevision @relation(fields: [revisionId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
+  @@unique([revisionId, workspaceId])
+  @@map("contract_acknowledgements")
+}
+
+model WorkerDocumentRequest {
+  id            String           @id @default(uuid()) @db.Uuid
+  workspaceId   String           @map("workspace_id") @db.Uuid
+  engagementId  String           @map("engagement_id") @db.Uuid
+  kind          String
+  note          String?
+  requestedById String           @map("requested_by_id") @db.Uuid
+  channel       String
+  status        String           @default("OPEN")
+  response      String?
+  dueAt         DateTime?        @map("due_at")
+  createdAt     DateTime         @default(now()) @map("created_at")
+  engagement    WorkerEngagement @relation(fields: [engagementId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
+  @@index([workspaceId, status, dueAt])
+  @@map("worker_document_requests")
+}
+
+model WorkerDocument {
+  reviewedInput        Json                  @map("reviewed_input")
+  verificationCipher   String?               @map("verification_cipher")
+  preparationStartedAt DateTime?             @map("preparation_started_at")
+  leaseId              String?               @map("lease_id") @db.Uuid
+  failureCode          String?               @map("failure_code")
+  id                   String                @id @default(uuid()) @db.Uuid
+  workspaceId          String                @map("workspace_id") @db.Uuid
+  engagementId         String                @map("engagement_id") @db.Uuid
+  serial               String                @unique
+  kind                 String
+  status               String                @default("PREPARING")
+  snapshot             Json
+  sourceHash           String                @map("source_hash")
+  ruleVersion          String                @map("rule_version")
+  templateVersion      String                @map("template_version")
+  verificationHash     String                @unique @map("verification_hash")
+  pdfHash              String?               @map("pdf_hash")
+  assetId              String?               @map("asset_id") @db.Uuid
+  issuedById           String                @map("issued_by_id") @db.Uuid
+  issuedAt             DateTime?             @map("issued_at")
+  revokedAt            DateTime?             @map("revoked_at")
+  privateReason        String?               @map("private_reason")
+  replacesId           String?               @unique @map("replaces_id") @db.Uuid
+  version              Int                   @default(1)
+  createdAt            DateTime              @default(now()) @map("created_at")
+  engagement           WorkerEngagement      @relation(fields: [engagementId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  asset                WorkerAsset?          @relation(fields: [assetId, workspaceId], references: [id, workspaceId])
+  replaces             WorkerDocument?       @relation("DocumentReplacement", fields: [replacesId, workspaceId], references: [id, workspaceId], onDelete: NoAction, onUpdate: NoAction)
+  replacement          WorkerDocument?       @relation("DocumentReplacement")
+  shares               WorkerDocumentShare[]
+
+  @@unique([id, workspaceId])
+  @@unique([replacesId, workspaceId])
+  @@index([workspaceId, status])
+  @@map("worker_documents")
+}
+
+model WorkerDocumentShare {
+  id          String         @id @default(uuid()) @db.Uuid
+  workspaceId String         @map("workspace_id") @db.Uuid
+  documentId  String         @map("document_id") @db.Uuid
+  userId      String         @map("user_id") @db.Uuid
+  tokenHash   String         @unique @map("token_hash")
+  expiresAt   DateTime       @map("expires_at")
+  revokedAt   DateTime?      @map("revoked_at")
+  createdAt   DateTime       @default(now()) @map("created_at")
+  document    WorkerDocument @relation(fields: [documentId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("worker_document_shares")
+}
+
+model WorkerAsset {
+  id              String                      @id @default(uuid()) @db.Uuid
+  workspaceId     String                      @map("workspace_id") @db.Uuid
+  workerId        String                      @map("worker_id") @db.Uuid
+  purpose         String
+  sha256          String
+  scanStatus      String                      @map("scan_status")
+  createdAt       DateTime                    @default(now()) @map("created_at")
+  worker          WorkerProfile               @relation(fields: [workerId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  attachment      Attachment?
+  issuedContracts WorkerContractRevision[]    @relation("IssuedContract")
+  originals       WorkerContractRevision[]    @relation("ContractOriginal")
+  evidence        ContractSignatureEvidence[]
+  documents       WorkerDocument[]
+
+  @@unique([id, workspaceId])
+  @@index([workerId])
+  @@map("worker_assets")
+}
+
+model WorkforceSettings {
+  contractTemplates Json @default("[]") @map("contract_templates")
+
+  workspaceId       String    @id @map("workspace_id") @db.Uuid
+  issuerName        String    @map("issuer_name")
+  address           String
+  contact           String
+  businessNature    String    @map("business_nature")
+  signatories       Json      @default("[]")
+  presets           Json      @default("[]")
+  retentionBasis    String    @map("retention_basis")
+  retentionReviewAt DateTime  @map("retention_review_at") @db.Date
+  legalHold         Boolean   @default(false) @map("legal_hold")
+  version           Int       @default(1)
+  workspace         Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@map("workforce_settings")
+}
+
+model WorkforceOperation {
+  id          String   @id @default(uuid()) @db.Uuid
+  workspaceId String   @map("workspace_id") @db.Uuid
+  requestId   String   @map("request_id") @db.Uuid
+  actorId     String   @map("actor_id") @db.Uuid
+  kind        String
+  payloadHash String   @map("payload_hash")
+  result      Json
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@unique([workspaceId, requestId])
+  @@map("workforce_operations")
 }

@@ -10,7 +10,7 @@ export class AppError extends Error {
         message: string,
         statusCode: number = StatusCodes.INTERNAL_SERVER_ERROR,
         code: string = 'INTERNAL_ERROR',
-        isOperational = true
+        isOperational = true,
     ) {
         super(message);
         this.statusCode = statusCode;
@@ -102,7 +102,7 @@ export class RateLimitError extends AppError {
 
 /** Something that has to be resolved before an account can be deleted. */
 export interface AccountDeletionBlocker {
-    code: 'SUPER_ADMIN' | 'OWNS_SHARED_WORKSPACE';
+    code: 'SUPER_ADMIN' | 'OWNS_SHARED_WORKSPACE' | 'WORKFORCE_LEGAL_HOLD';
     message: string;
     workspaces?: Array<{ id: string; name: string; otherMembers: number }>;
 }
@@ -136,9 +136,9 @@ export class StorageQuotaExceededError extends AppError {
 
     constructor(usedBytes: number, limitBytes: number, incomingBytes: number) {
         super(
-            `This workspace has used ${formatBytes(usedBytes)} of its ${formatBytes(limitBytes)} storage, `
-            + `so this ${formatBytes(incomingBytes)} file won't fit. Remove files you no longer need, `
-            + 'or ask an owner or admin to request more space under Business Settings → Storage.',
+            `This workspace has used ${formatBytes(usedBytes)} of its ${formatBytes(limitBytes)} storage, ` +
+                `so this ${formatBytes(incomingBytes)} file won't fit. Remove files you no longer need, ` +
+                'or ask an owner or admin to request more space under Business Settings → Storage.',
             StatusCodes.FORBIDDEN,
             'STORAGE_QUOTA_EXCEEDED',
         );

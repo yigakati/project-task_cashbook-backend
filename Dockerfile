@@ -35,7 +35,7 @@ RUN npm run build && npm run build:scripts
 # ── Stage 3: Production Image ───────────────────────────
 FROM node:22-alpine AS runner
 
-RUN apk add --no-cache tini
+RUN apk add --no-cache tini poppler-utils
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 
 WORKDIR /app

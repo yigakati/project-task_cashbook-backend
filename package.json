@@ -35,7 +35,9 @@
     "format:apple": "prettier --write src/modules/auth/apple.provider.ts src/modules/auth/device-auth.routes.ts src/modules/auth/auth.service.ts src/modules/auth/auth.routes.ts src/modules/auth/auth.controller.ts src/modules/account-deletion/account-deletion.service.ts src/test/auth/apple-auth.test.ts src/test/auth/apple-migration.test.ts",
     "format:apple:check": "prettier --check src/modules/auth/apple.provider.ts src/modules/auth/device-auth.routes.ts src/modules/auth/auth.service.ts src/modules/auth/auth.routes.ts src/modules/auth/auth.controller.ts src/modules/account-deletion/account-deletion.service.ts src/test/auth/apple-auth.test.ts src/test/auth/apple-migration.test.ts",
     "format:invoices": "prettier --write \"src/modules/invoicing/*.ts\" \"docs/invoice-templates.md\"",
-    "format:invoices:check": "prettier --check \"src/modules/invoicing/*.ts\" \"docs/invoice-templates.md\""
+    "format:invoices:check": "prettier --check \"src/modules/invoicing/*.ts\" \"docs/invoice-templates.md\"",
+    "format:workforce": "prettier --write \"src/modules/workforce/*.ts\" \"src/jobs/workforceScheduler.ts\" \"src/test/workforce/*.ts\"",
+    "format:workforce:check": "prettier --check \"src/modules/workforce/*.ts\" \"src/jobs/workforceScheduler.ts\" \"src/test/workforce/*.ts\""
   },
   "keywords": [],
   "author": "",
@@ -74,16 +76,20 @@
     "nodemailer": "^9.0.3",
     "pdfkit": "^0.17.2",
     "prisma": "^6.19.2",
+    "qrcode": "^1.5.4",
     "reflect-metadata": "^0.2.2",
     "sharp": "^0.34.5",
     "tsyringe": "^4.10.0",
     "uuid": "^13.0.0",
     "winston": "^3.19.0",
+    "yazl": "^3.3.1",
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@swc/core": "^1.15.46",
+    "@types/qrcode": "^1.5.6",
     "@types/supertest": "^7.2.1",
+    "@types/yazl": "^3.3.1",
     "@vitest/coverage-v8": "^3.2.7",
     "prettier": "3.9.10",
     "supertest": "^7.2.2",
