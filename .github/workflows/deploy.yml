@@ -98,6 +98,12 @@ jobs:
             # This prevents the "permission denied" error on /etc/rancher/k3s/k3s.yaml
             export KUBECONFIG=~/.kube/config
 
+            # 0. Native app sign-in (Google/OC via /auth/mobile). The iOS app
+            # needs this on. Re-applying the same value changes nothing.
+            kubectl set env deployment/inchange-app \
+              MOBILE_AUTH_ENABLED=true \
+              -n inchange-app
+
             # 1. Update the Deployment to use the new image SHA
             # K3s will see the new hash and automatically pull it (because of imagePullPolicy: Always)
             kubectl set image deployment/inchange-app \
