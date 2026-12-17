@@ -34,6 +34,8 @@ import { assertSameCurrency, normalizeCurrency } from '../../core/finance';
 import sharp from 'sharp';
 import { logger } from '../../utils/logger';
 import { StorageService } from '../files/storage.service';
+import { PostingService } from '../../core/ledger/posting.service';
+import { buildObligationJournal } from '../../core/ledger/rules/obligation.rules';
 import { assertCashbookWritable } from '../cashbooks/cashbook-state';
 import {
     ARTWORK_FILE_PATTERN,
@@ -70,6 +72,7 @@ export class InvoicingService {
         private repository: InvoicingRepository,
         private inventoryService: InventoryService,
         private storage: StorageService,
+        private postingService: PostingService,
         @inject('PrismaClient') private prisma: PrismaClient,
     ) {}
 
@@ -522,6 +525,32 @@ export class InvoicingService {
                 },
             });
             obligationId = obligation.id;
+
+            // Put the invoice receivable on the balance sheet (Dr AR / Cr Deferred Revenue)
+            // so settlements, void write-offs, and AR control integrity stay balanced.
+            const invoiceTotal = new Decimal(invoice.totalAmount);
+            if (config.LEDGER_MODE !== 'off' && invoiceTotal.greaterThan(0)) {
+                await this.postingService.post(
+                    tx,
+                    buildObligationJournal({
+                        workspaceId,
+                        cashbookId,
+                        obligationId: obligation.id,
+                        version: obligation.version,
+                        type: 'RECEIVABLE',
+                        totalAmount: invoiceTotal,
+                        title: obligation.title,
+                        entryDate: invoice.issueDate ?? obligation.createdAt,
+                        currency: cashbook.currency,
+                        createdById: userId,
+                        contactId: obligation.contactId,
+                    }),
+                    {
+                        applyCaches: config.LEDGER_MODE === 'on',
+                        onDuplicate: 'RETURN_EXISTING',
+                    },
+                );
+            }
 
             // 3. Stock movements: SALE → permanent COGS stock-out; RENTAL → RENTAL_OUT + InventoryRental
             const rentalLines = invoice.items.filter(
