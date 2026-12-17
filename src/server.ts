@@ -56,12 +56,19 @@ async function bootstrap() {
             logger.warn('⚠️  Superadmin reconciliation failed', { error });
         }
 
-        // Make sure the app-store review sign-in exists and works. Idempotent
-        // and safe across replicas (advisory lock); non-fatal like the above.
+        // Make sure the app-store review sign-ins (Play Store & Apple App Store)
+        // exist, work, and carry isolated demo data. Idempotent and safe across
+        // replicas (advisory lock); non-fatal like the above.
         try {
             const { container } = await import('tsyringe');
-            const result = await container.resolve(ReviewAccountService).ensure();
-            logger.info('Review account check complete', { status: result.status, email: result.email });
+            const results = await container.resolve(ReviewAccountService).ensureAll();
+            logger.info('Review account checks complete', {
+                accounts: results.map((r) => ({
+                    status: r.status,
+                    email: r.email,
+                    demoSeeded: r.demoSeeded,
+                })),
+            });
         } catch (error) {
             logger.warn('⚠️  Review account check failed', { error });
         }

@@ -8,13 +8,23 @@ import { config } from '../../config';
 import { resetDatabase, testPrisma } from '../../test/setup';
 import { resolveService } from '../../test/container';
 import { AuthService } from '../auth/auth.service';
+import { AccountDeletionService } from '../account-deletion/account-deletion.service';
+import { LedgerIntegrityService } from '../../core/ledger/integrity.service';
 import { ReviewAccountService } from './review-account.service';
 
 const creds = { email: 'user@playstore.com', password: 'secret2026' };
+const appleCreds = {
+    email: 'apple-review@inchange.odixtec.com',
+    password: 'InChangeReview2026!',
+    firstName: 'App Store',
+    lastName: 'Reviewer',
+    seedDemoData: true,
+};
 const review = () => resolveService(ReviewAccountService);
-const signIn = () => resolveService(AuthService).login({ email: creds.email, password: creds.password } as never);
+const signIn = (c = creds) =>
+    resolveService(AuthService).login({ email: c.email, password: c.password } as never);
 
-const accounts = () => testPrisma.user.findMany({ where: { email: creds.email } });
+const accounts = (email = creds.email) => testPrisma.user.findMany({ where: { email } });
 const personalWorkspaces = (ownerId: string) =>
     testPrisma.workspace.findMany({ where: { ownerId, type: WorkspaceType.PERSONAL, isActive: true } });
 
@@ -103,5 +113,96 @@ describe('review account', () => {
         (config as { SUPER_ADMIN_EMAILS: string }).SUPER_ADMIN_EMAILS = creds.email;
         expect(await review().ensure(creds)).toMatchObject({ status: 'refused' });
         expect(await accounts()).toHaveLength(0);
+    });
+
+    it('clears a failed-login lockout when repairing a review account', async () => {
+        await review().ensure(creds);
+        const [user] = await accounts();
+        await testPrisma.loginHistory.createMany({
+            data: Array.from({ length: 6 }, () => ({
+                userId: user.id,
+                status: 'FAILED',
+                reason: 'Invalid password',
+            })),
+        });
+
+        await expect(signIn()).rejects.toThrow(/temporarily locked/i);
+
+        const repaired = await review().ensure(creds);
+        expect(repaired).toMatchObject({ status: 'repaired', repaired: ['locked'] });
+        expect((await signIn()).accessToken).toBeTruthy();
+    });
+
+    it('provisions the Apple review account with balanced fictional demo data and zero deletion blockers', async () => {
+        const created = await review().ensure(appleCreds);
+        expect(created).toMatchObject({
+            status: 'created',
+            email: appleCreds.email,
+            demoSeeded: true,
+        });
+
+        const [user] = await accounts(appleCreds.email);
+        expect(user).toMatchObject({
+            firstName: 'App Store',
+            lastName: 'Reviewer',
+            emailVerified: true,
+            isActive: true,
+            isSuperAdmin: false,
+        });
+
+        const session = await signIn(appleCreds);
+        expect(session.accessToken).toBeTruthy();
+
+        const workspaces = await testPrisma.workspace.findMany({
+            where: { ownerId: user.id, isActive: true },
+        });
+        const personal = workspaces.find((w) => w.type === WorkspaceType.PERSONAL);
+        const business = workspaces.find((w) => w.type === WorkspaceType.BUSINESS);
+        expect(personal).toBeDefined();
+        expect(business).toBeDefined();
+
+        // Populated across core modules
+        expect(await testPrisma.entry.count({ where: { cashbook: { workspaceId: personal!.id } } })).toBeGreaterThanOrEqual(5);
+        expect(await testPrisma.entry.count({ where: { cashbook: { workspaceId: business!.id } } })).toBeGreaterThanOrEqual(7);
+        expect(await testPrisma.invoice.count({ where: { workspaceId: business!.id } })).toBe(2);
+        expect(await testPrisma.inventoryItem.count({ where: { workspaceId: business!.id } })).toBe(2);
+        expect(await testPrisma.housingProperty.count({ where: { workspaceId: business!.id } })).toBe(1);
+        expect(await testPrisma.housingUnit.count({ where: { workspaceId: business!.id } })).toBe(3);
+        expect(await testPrisma.housingTenancy.count({ where: { workspaceId: business!.id } })).toBe(1);
+        expect(await testPrisma.target.count({ where: { workspaceId: business!.id } })).toBe(1);
+        expect(await testPrisma.project.count({ where: { workspaceId: business!.id } })).toBe(1);
+        expect(await testPrisma.task.count({ where: { workspaceId: business!.id } })).toBe(2);
+
+        // Every seeded workspace must balance with zero ledger integrity findings
+        const integrity = resolveService(LedgerIntegrityService);
+        for (const ws of workspaces) {
+            const report = await integrity.verifyWorkspace(ws.id);
+            expect(report.findings).toEqual([]);
+            expect(report.ok).toBe(true);
+        }
+
+        // Sole-owner demo business must NOT block in-app account deletion
+        const deletionPlan = await resolveService(AccountDeletionService).plan(user.id);
+        expect(deletionPlan.blockers).toEqual([]);
+        expect(deletionPlan.workspacesToDelete).toHaveLength(2);
+
+        // Re-running is completely idempotent
+        const beforeAudits = await testPrisma.auditLog.count();
+        expect(await review().ensure(appleCreds)).toMatchObject({ status: 'unchanged' });
+        expect(await testPrisma.auditLog.count()).toBe(beforeAudits);
+    });
+
+    it('ensureAll provisions both Google Play and Apple App Store review accounts cleanly', async () => {
+        const results = await review().ensureAll();
+        expect(results.map((r) => r.email)).toEqual(
+            expect.arrayContaining([
+                config.REVIEW_ACCOUNT_EMAIL,
+                config.APPLE_REVIEW_ACCOUNT_EMAIL,
+            ]),
+        );
+        expect(results.every((r) => r.status === 'created')).toBe(true);
+
+        const secondPass = await review().ensureAll();
+        expect(secondPass.every((r) => r.status === 'unchanged')).toBe(true);
     });
 });

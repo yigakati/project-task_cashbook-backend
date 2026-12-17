@@ -94,6 +94,8 @@ import { TimeTrackingService } from '../modules/time-tracking/time-tracking.serv
 import { NotificationsService } from '../modules/notifications/notifications.service';
 import { PeerLinksService } from '../modules/peer-links/peer-links.service';
 import { PlatformService } from '../modules/platform/platform.service';
+import { ReviewAccountDemoSeeder } from '../modules/platform/review-account-demo.seed';
+import { ReviewAccountService } from '../modules/platform/review-account.service';
 import { LedgerReportsService } from '../modules/ledger-reports/ledger-reports.service';
 import { ChartOfAccountsService } from '../modules/chart-of-accounts/chart-of-accounts.service';
 import { PostingService } from '../core/ledger/posting.service';
@@ -150,6 +152,8 @@ container.registerSingleton(TimeTrackingService);
 container.registerSingleton(NotificationsService);
 container.registerSingleton(PeerLinksService);
 container.registerSingleton(PlatformService);
+container.registerSingleton(ReviewAccountDemoSeeder);
+container.registerSingleton(ReviewAccountService);
 container.registerSingleton(LedgerReportsService);
 container.registerSingleton(ChartOfAccountsService);
 // The single writer of the ledger and of every cached balance.
