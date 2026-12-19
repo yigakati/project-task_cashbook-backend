@@ -41,6 +41,8 @@ export default defineConfig({
                         'src/core/ledger/rules/entry.rules.test.ts',
                         'src/middlewares/validate.test.ts',
                         'src/modules/ticketing/pricing.test.ts',
+                        'src/modules/housing/housing-access.test.ts',
+                        'src/modules/workspace-branding/workspace-branding.unit.test.ts',
                     ],
                     coverage: {
                         provider: 'v8',
@@ -67,6 +69,8 @@ export default defineConfig({
                         'src/core/ledger/rules/entry.rules.test.ts',
                         'src/middlewares/validate.test.ts',
                         'src/modules/ticketing/pricing.test.ts',
+                        'src/modules/housing/housing-access.test.ts',
+                        'src/modules/workspace-branding/workspace-branding.unit.test.ts',
                     ],
                     globalSetup: ['src/test/global-setup.ts'],
                     setupFiles: ['src/test/setup.ts'],

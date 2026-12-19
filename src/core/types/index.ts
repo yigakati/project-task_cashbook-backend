@@ -213,6 +213,8 @@ export enum AuditAction {
     // Workspace
     WORKSPACE_CREATED = 'WORKSPACE_CREATED',
     WORKSPACE_UPDATED = 'WORKSPACE_UPDATED',
+    /** Logo or accent colour changed via /workspaces/:id/branding. */
+    WORKSPACE_BRANDING_UPDATED = 'WORKSPACE_BRANDING_UPDATED',
     WORKSPACE_DELETED = 'WORKSPACE_DELETED',
     MEMBER_INVITED = 'MEMBER_INVITED',
     MEMBER_IMPORTED = 'MEMBER_IMPORTED',
