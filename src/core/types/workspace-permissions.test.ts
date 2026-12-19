@@ -469,3 +469,43 @@ describe('assignableRoles', () => {
         expect(assignableRoles(MEMBER)).toEqual([]);
     });
 });
+
+/**
+ * Phase 0 of dynamic feature control: housing got its own permission pair so
+ * it can be granted — and later toggled — independently of inventory. The
+ * split must not have cost any existing role its housing access.
+ */
+describe('housing permissions (split from inventory)', () => {
+    const ALL_ROLES = Object.values(WorkspaceRole) as WorkspaceRole[];
+
+    it('are distinct permissions, not aliases of the inventory pair', () => {
+        expect(P.VIEW_HOUSING).toBe('VIEW_HOUSING');
+        expect(P.MANAGE_HOUSING).toBe('MANAGE_HOUSING');
+        expect(new Set([P.VIEW_HOUSING, P.MANAGE_HOUSING, P.VIEW_INVENTORY, P.MANAGE_INVENTORY]).size).toBe(4);
+    });
+
+    it.each(ALL_ROLES)('%s keeps exactly the housing access it had through inventory', (role) => {
+        expect(hasWorkspacePermission(role, P.VIEW_HOUSING)).toBe(
+            hasWorkspacePermission(role, P.VIEW_INVENTORY),
+        );
+        expect(hasWorkspacePermission(role, P.MANAGE_HOUSING)).toBe(
+            hasWorkspacePermission(role, P.MANAGE_INVENTORY),
+        );
+    });
+
+    it('is held by the roles that ran housing before the split', () => {
+        for (const role of [OWNER, ADMIN, GENERAL_MANAGER, ACCOUNTANT, SUB_ACCOUNTANT]) {
+            expect(hasWorkspacePermission(role, P.VIEW_HOUSING)).toBe(true);
+            expect(hasWorkspacePermission(role, P.MANAGE_HOUSING)).toBe(true);
+        }
+        for (const role of [PROJECT_MANAGER, HR, MEMBER, DEVELOPER]) {
+            expect(hasWorkspacePermission(role, P.VIEW_HOUSING)).toBe(false);
+            expect(hasWorkspacePermission(role, P.MANAGE_HOUSING)).toBe(false);
+        }
+    });
+
+    it('is not granted to anyone with no role', () => {
+        expect(hasWorkspacePermission(null, P.VIEW_HOUSING)).toBe(false);
+        expect(hasWorkspacePermission(undefined, P.MANAGE_HOUSING)).toBe(false);
+    });
+});

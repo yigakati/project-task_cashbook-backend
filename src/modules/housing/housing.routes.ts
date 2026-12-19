@@ -27,13 +27,13 @@ const handle =
     };
 const param = (r: AuthenticatedRequest, key: string) => r.params[key] as string;
 const ids = (...keys: string[]) => validate(uuidParams(...keys), 'params');
-const write = requireWorkspaceMember(WorkspacePermission.MANAGE_INVENTORY) as RequestHandler;
+const write = requireWorkspaceMember(WorkspacePermission.MANAGE_HOUSING) as RequestHandler;
 export const housingWorkspaceRouter = Router({ mergeParams: true });
 const ws = housingWorkspaceRouter;
 ws.use(
     authenticate as RequestHandler,
     ids('workspaceId'),
-    requireWorkspaceMember(WorkspacePermission.VIEW_INVENTORY) as RequestHandler,
+    requireWorkspaceMember(WorkspacePermission.VIEW_HOUSING) as RequestHandler,
 );
 ws.get(
     '/summary',

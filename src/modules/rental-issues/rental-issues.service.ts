@@ -58,7 +58,13 @@ export class RentalIssuesService {
                 side: 'TENANT' as const,
             };
         try {
-            await housingWorkspace(tx, workspaceId, userId, true);
+            await housingWorkspace(
+                tx,
+                workspaceId,
+                userId,
+                true,
+                target.tenancyId ? 'HOUSING' : 'INVENTORY',
+            );
         } catch (error) {
             if (error instanceof AppError && [403, 404].includes(error.statusCode))
                 throw new NotFoundError('Rental');

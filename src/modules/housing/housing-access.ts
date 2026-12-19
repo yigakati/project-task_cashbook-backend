@@ -7,11 +7,30 @@ import {
 import { CashbookPermission, hasPermission } from '../../core/types/permissions';
 import { CashbookRole, WorkspaceRole } from '../../core/types';
 
+/**
+ * Which landlord-side module a rental surface belongs to. Housing tenancies are
+ * governed by the housing permissions; item rentals (InventoryRental) stay on
+ * the inventory pair — rental-issues serves both and must not cross them.
+ */
+export type RentalModule = 'HOUSING' | 'INVENTORY';
+
+const RENTAL_PERMISSIONS: Record<
+    RentalModule,
+    { read: WorkspacePermission; write: WorkspacePermission }
+> = {
+    HOUSING: { read: WorkspacePermission.VIEW_HOUSING, write: WorkspacePermission.MANAGE_HOUSING },
+    INVENTORY: {
+        read: WorkspacePermission.VIEW_INVENTORY,
+        write: WorkspacePermission.MANAGE_INVENTORY,
+    },
+};
+
 export async function housingWorkspace(
     tx: Prisma.TransactionClient,
     workspaceId: string,
     userId: string,
     write = false,
+    module: RentalModule = 'HOUSING',
 ) {
     if (!(await tx.user.findFirst({ where: { id: userId, isActive: true, deletedAt: null } })))
         throw new NotFoundError('User');
@@ -29,7 +48,7 @@ export async function housingWorkspace(
     if (
         !hasWorkspacePermission(
             role,
-            write ? WorkspacePermission.MANAGE_INVENTORY : WorkspacePermission.VIEW_INVENTORY,
+            write ? RENTAL_PERMISSIONS[module].write : RENTAL_PERMISSIONS[module].read,
         )
     ) {
         throw new AuthorizationError('You cannot manage rentals in this workspace');
