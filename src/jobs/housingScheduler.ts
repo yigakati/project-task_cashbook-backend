@@ -7,6 +7,7 @@ import { rentalNotify } from '../modules/housing/housing-access';
 import { dbDate, isoDate } from '../modules/housing/housing-schedule';
 import { housingLabel } from '../modules/housing/housing-properties.service';
 import { logger } from '../utils/logger';
+import { keepWhereFeatureEnabled } from '../core/features/feature-access';
 
 /** Deterministic per-period daily reminder keys survive retries and replicas.
  * Rows and notifications commit together, without depending on Redis delivery. */
@@ -18,10 +19,13 @@ export async function scanHousing(prisma: PrismaClient, service: HousingService,
             orderBy: { id: 'asc' },
             take: 100,
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-            select: { id: true },
+            select: { id: true, workspaceId: true },
         });
         if (!batch.length) break;
-        for (const item of batch) {
+        // Only landlords with Housing on get schedules and reminders; the
+        // tenancies of the rest are left exactly as they are (docs §7.2).
+        const live = await keepWhereFeatureEnabled('HOUSING', batch, (t) => t.workspaceId, prisma);
+        for (const item of live) {
             try {
                 await prisma.$transaction(
                     async (tx) => {

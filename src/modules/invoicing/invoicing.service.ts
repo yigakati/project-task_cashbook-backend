@@ -1,4 +1,7 @@
 import { injectable, inject } from 'tsyringe';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
+import { createFeatureMemo } from '../../core/features/feature-resolver.service';
+import type { FeatureKeyId } from '../../core/features/feature-catalog';
 import {
     PrismaClient,
     InvoiceSettings,
@@ -175,6 +178,7 @@ export class InvoicingService {
                 dto.discountAmount,
                 invoiceCurrency,
             );
+        await this.assertLineItemFeatures(workspaceId, userId, items);
 
         if (totalAmount.lessThan(0)) {
             throw new AppError('Invoice total cannot be negative', 400, 'NEGATIVE_TOTAL');
@@ -342,6 +346,7 @@ export class InvoicingService {
                   nextCurrency,
               )
             : null;
+        if (calculated) await this.assertLineItemFeatures(workspaceId, userId, calculated.items);
         const discountAmount = new Decimal(dto.discountAmount ?? existing.discountAmount);
         const totalAmount =
             calculated?.totalAmount ??
@@ -1419,6 +1424,38 @@ export class InvoicingService {
     // ═══════════════════════════════════════════════════════
     // ─── Private Helpers ───────────────────────────────────
     // ═══════════════════════════════════════════════════════
+
+    /**
+     * Cross-feature line items (docs §2.3, §7.2), checked on the lines as
+     * resolved (a catalog product may bring its own inventory link):
+     * catalog products and taxes need Products & services, stock lines need
+     * Inventory and rental lines need Item Rentals. Invoicing itself works
+     * for free-text service lines with all of those off.
+     *
+     * Only new or rewritten lines are checked: sending, voiding and paying an
+     * existing invoice never are, so historical invoices still close.
+     */
+    private async assertLineItemFeatures(
+        workspaceId: string,
+        userId: string,
+        items: ReadonlyArray<{
+            productServiceId?: string | null;
+            inventoryItemId?: string | null;
+            lineType?: string | null;
+            taxId?: string | null;
+        }>,
+    ): Promise<void> {
+        const needed = new Set<FeatureKeyId>();
+        for (const item of items) {
+            if (item.productServiceId || item.taxId) needed.add('INVOICING.CATALOG');
+            if (item.lineType === 'RENTAL') needed.add('INVENTORY.ITEM_RENTALS');
+            else if (item.inventoryItemId) needed.add('INVENTORY');
+        }
+        const memo = createFeatureMemo();
+        for (const key of needed) {
+            await assertWorkspaceFeature(workspaceId, key, userId, { memo });
+        }
+    }
 
     /**
      * Calculate all invoice totals server-side using Decimal.js precision.

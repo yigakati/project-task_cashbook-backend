@@ -1,4 +1,5 @@
 import { injectable, inject } from 'tsyringe';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
 import { PrismaClient, WorkSessionStatus } from '@prisma/client';
 import { MembersRepository } from './members.repository';
 import { NotFoundError, ConflictError, AuthorizationError, AppError } from '../../core/errors/AppError';
@@ -132,6 +133,13 @@ export class MembersService {
             throw new AuthorizationError(
                 'Only someone who can manage ticketing may put a member on the ticket desk',
             );
+        }
+
+        // Putting someone ON the desk needs a desk. Reading an existing tag,
+        // keeping it, or taking someone off stays possible with ticketing off,
+        // so a workspace can always clean up after switching the module off.
+        if (nextTag === 'TICKETING' && currentTag !== 'TICKETING') {
+            await assertWorkspaceFeature(workspaceId, 'TICKETING', actorUserId, { db: this.prisma });
         }
     }
 

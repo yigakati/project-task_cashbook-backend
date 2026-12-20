@@ -1,4 +1,5 @@
 import { injectable, inject } from 'tsyringe';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
 import { Prisma, PrismaClient, ObligationStatus, ObligationType, InventoryReferenceType } from '@prisma/client';
 import { ObligationsRepository } from './obligations.repository';
 import {
@@ -111,6 +112,11 @@ export class ObligationsService {
 
         if (!cashbook || !cashbook.isActive) {
             throw new NotFoundError('Cashbook');
+        }
+
+        // Stock purchase lines on a payable are an Inventory capability.
+        if (dto.inventoryItems?.length && dto.type === ObligationType.PAYABLE) {
+            await assertWorkspaceFeature(cashbook.workspaceId, 'INVENTORY', userId);
         }
 
         if (dto.contactId) {

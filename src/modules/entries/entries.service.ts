@@ -9,6 +9,7 @@ import {
 import { Decimal } from '@prisma/client/runtime/library';
 import { EntriesRepository } from './entries.repository';
 import { syncSharedEntry } from '../shared-entries/shared-entries.lifecycle';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
 import { assertCashbookWritable } from '../cashbooks/cashbook-state';
 import {
     NotFoundError,
@@ -469,6 +470,7 @@ export class EntriesService {
      */
     async createEntry(cashbookId: string, userId: string, dto: CreateEntryDto) {
         const entry = await withFinancialTransaction(this.prisma, async (tx) => {
+            await this.assertInventoryLinkAllowed(tx, cashbookId, userId, dto.inventoryItems);
             const created = await this.createEntryWithin(tx, cashbookId, userId, dto);
             await syncSharedEntry(tx, created.id);
             return created;
@@ -1003,6 +1005,7 @@ export class EntriesService {
         }
 
         const updated = await withFinancialTransaction(this.prisma, async (tx) => {
+            await this.assertInventoryLinkAllowed(tx, cashbook.id, userId, dto.inventoryItems);
             await this.validateEntryReferences(tx, cashbook.workspaceId, dto);
             // Lock every row this write may touch, once, in a globally consistent
             // order. Locking BOTH the current and the target wallet here is what
@@ -2430,6 +2433,37 @@ export class EntriesService {
      * membership row; everyone else needs one, which is what keeps a
      * PROJECT_MANAGER confined to the books they were granted.
      */
+    /**
+     * Linking stock movements to an entry is an Inventory capability (docs
+     * §7.2). Only a request that ADDS items is refused when Inventory is off:
+     * an empty list clears the links (reversing the movements), and anything
+     * without `inventoryItems` never touches stock, so historical entries can
+     * still be edited, reversed and deleted with the module switched off.
+     *
+     * Settling an existing obligation from an entry is deliberately NOT gated
+     * on Obligations: with the module off no new obligation can be created,
+     * and an already-open one (an old invoice's receivable, say) must still be
+     * payable so the books can close.
+     *
+     * Checked in the routed wrappers only; internal callers of
+     * `createEntryWithin` (stock transfers, rentals, ticketing) are gated by
+     * their own feature guards.
+     */
+    private async assertInventoryLinkAllowed(
+        tx: Prisma.TransactionClient,
+        cashbookId: string,
+        userId: string,
+        inventoryItems: readonly unknown[] | null | undefined,
+    ): Promise<void> {
+        if (!inventoryItems?.length) return;
+        const book = await tx.cashbook.findUnique({
+            where: { id: cashbookId },
+            select: { workspaceId: true },
+        });
+        if (!book) return; // the write itself answers with its usual 404
+        await assertWorkspaceFeature(book.workspaceId, 'INVENTORY', userId, { db: tx });
+    }
+
     private async validateEntryReferences(
         tx: Prisma.TransactionClient,
         workspaceId: string,

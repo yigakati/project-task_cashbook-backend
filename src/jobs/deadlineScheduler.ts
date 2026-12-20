@@ -1,4 +1,5 @@
 import { getPrismaClient } from '../config/database';
+import { keepWhereFeatureEnabled } from '../core/features/feature-access';
 import { notificationsQueue } from '../config/queues';
 import { NotificationType } from '@prisma/client';
 import { logger } from '../utils/logger';
@@ -53,7 +54,8 @@ async function scanDueSoon(): Promise<void> {
     });
 
     let dispatched = 0;
-    for (const task of tasks) {
+    // Projects & Tasks switched off in a workspace: no deadline nudges there.
+    for (const task of await keepWhereFeatureEnabled('PROJECTS_TASKS', tasks, (t) => t.workspaceId, prisma)) {
         for (const { userId } of task.assignments) {
             const sent = await dispatchIfNotCoolingDown(
                 userId,
@@ -84,7 +86,8 @@ async function scanOverdue(): Promise<void> {
     });
 
     let dispatched = 0;
-    for (const task of tasks) {
+    // Projects & Tasks switched off in a workspace: no deadline nudges there.
+    for (const task of await keepWhereFeatureEnabled('PROJECTS_TASKS', tasks, (t) => t.workspaceId, prisma)) {
         for (const { userId } of task.assignments) {
             const sent = await dispatchIfNotCoolingDown(
                 userId,

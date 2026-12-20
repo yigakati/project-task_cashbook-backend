@@ -5,8 +5,17 @@ import { issueSchema, messageSchema, issueQuerySchema } from './rental-issues.dt
 import { housingLabel } from '../housing/housing-properties.service';
 import { housingWorkspace, rentalNotify } from '../housing/housing-access';
 import { entryRecipient } from '../shared-entries/shared-entries.lifecycle';
-import { AppError, ConflictError, NotFoundError } from '../../core/errors/AppError';
+import {
+    AppError,
+    ConflictError,
+    FeatureDisabledError,
+    NotFoundError,
+} from '../../core/errors/AppError';
 import { withFinancialTransaction } from '../../core/db/transaction';
+import {
+    assertNotGloballyWithdrawn,
+    assertWorkspaceFeature,
+} from '../../core/features/feature-access';
 
 @injectable()
 export class RentalIssuesService {
@@ -49,7 +58,15 @@ export class RentalIssuesService {
             select: { ownerId: true },
         });
         if (!ws) throw new NotFoundError('Rental');
-        if (tenantId === userId)
+        // One issue thread serves two modules (docs §2.3): a tenancy's thread
+        // answers to Housing, an item rental's to Item Rentals, so switching
+        // one off never touches the other's threads.
+        const feature = target.tenancyId ? 'HOUSING' : 'INVENTORY.ITEM_RENTALS';
+        if (tenantId === userId) {
+            // The tenant/borrower side is person-scoped: only the platform
+            // kill-switch applies, never the landlord's workspace toggle.
+            // A DB-verified superadmin previewing the portal gets through.
+            await assertNotGloballyWithdrawn(feature, userId, tx);
             return {
                 workspaceId,
                 tenantId,
@@ -57,6 +74,7 @@ export class RentalIssuesService {
                 subjectLabel,
                 side: 'TENANT' as const,
             };
+        }
         try {
             await housingWorkspace(
                 tx,
@@ -70,6 +88,9 @@ export class RentalIssuesService {
                 throw new NotFoundError('Rental');
             throw error;
         }
+        // Landlord staff are confirmed above, so they may be told the module
+        // is off rather than shown a 404.
+        await assertWorkspaceFeature(workspaceId, feature, userId, { db: tx });
         return {
             workspaceId,
             tenantId,
@@ -116,7 +137,9 @@ export class RentalIssuesService {
                         endDate: r.endDate,
                     });
             } catch (e) {
-                if (!(e instanceof NotFoundError)) throw e;
+                // Only the borrower's side is listed; a landlord-side refusal
+                // (no access, or the module off there) just means "not yours".
+                if (!(e instanceof NotFoundError) && !(e instanceof FeatureDisabledError)) throw e;
             }
         }
         return visible;

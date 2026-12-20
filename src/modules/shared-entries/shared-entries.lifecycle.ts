@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { checkWorkspaceFeature } from '../../core/features/feature-access';
 
 /** A connection's signatory is authoritative; never guess an organisation's
  * recipient from a billing email or fan a private payment out to its members. */
@@ -72,7 +73,15 @@ export async function syncSharedEntry(tx: Prisma.TransactionClient, entryId: str
         && entry.createdBy.isActive && !entry.createdBy.deletedAt
         && entry.cashbook.workspace.isActive && !entry.integrationApiKeyId
         && !entry.obligation?.peerLinkId && !entry.receivedSharedEntry;
-    const recipientId = eligible
+    // Outbound sharing is the sender workspace's Shared Entries capability.
+    // With it off no new offer is made, and pending ones are cancelled on
+    // the next edit/reversal like any other entry that stopped qualifying.
+    // Reversals, journals and inventory never depend on this.
+    const sharingOn = eligible
+        && (await checkWorkspaceFeature(
+            entry.cashbook.workspaceId, 'CASHBOOKS.SHARED_ENTRIES', null, { db: tx },
+        )).enabled;
+    const recipientId = sharingOn
         ? await entryRecipient(tx, entry.contactId!, entry.cashbook.workspaceId) : null;
     const recipient = recipientId === entry.createdById ? null : recipientId;
 
