@@ -295,7 +295,7 @@ describe('default feature seeding at workspace creation', () => {
             data: { defaultBusiness: true },
         });
         const owner = await createUser();
-        const ws = await createWorkspace(owner.id);
+        const ws = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await seedDefaultWorkspaceFeatures(testPrisma, ws.id, 'BUSINESS');
         expect((await featureRows(ws.id)).HOUSING.enabled).toBe(true);
     });
@@ -308,7 +308,7 @@ describe('backfillWorkspaceFeatures', () => {
         const owner = await createUser();
 
         // A business holding inventory and a migrated TICKETING grant.
-        const shop = await createWorkspace(owner.id);
+        const shop = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await createInventoryItem(shop.id);
         await testPrisma.workspaceFeature.create({
             data: {
@@ -328,7 +328,7 @@ describe('backfillWorkspaceFeatures', () => {
         await createProject(personal.id, owner.id);
 
         // A business someone already chose to keep housing off in.
-        const landlord = await createWorkspace(owner.id);
+        const landlord = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await testPrisma.housingProperty.create({
             data: {
                 workspaceId: landlord.id,
@@ -407,8 +407,8 @@ describe('backfillWorkspaceFeatures', () => {
 describe('GET /api/v1/workspaces → resolvedFeatures', () => {
     it('returns every catalog feature per workspace plus the legacy enabled list, resolved in one batch', async () => {
         const owner = await createUser();
-        const a = await createWorkspace(owner.id);
-        const b = await createWorkspace(owner.id);
+        const a = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
+        const b = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await addWorkspaceMember(a.id, owner.id, WorkspaceRole.OWNER);
         await addWorkspaceMember(b.id, owner.id, WorkspaceRole.OWNER);
         await seedDefaultWorkspaceFeatures(testPrisma, a.id, 'BUSINESS');
@@ -493,7 +493,7 @@ describe('GET /api/v1/workspaces → resolvedFeatures', () => {
         const admin = await createUser();
         await testPrisma.user.update({ where: { id: admin.id }, data: { isSuperAdmin: true } });
         const staff = await createUser();
-        const ws = await createWorkspace(admin.id);
+        const ws = await createWorkspace(admin.id, { features: 'PLATFORM_DEFAULTS' });
         await addWorkspaceMember(ws.id, admin.id, WorkspaceRole.OWNER);
         await addWorkspaceMember(ws.id, staff.id, WorkspaceRole.MEMBER);
         await seedDefaultWorkspaceFeatures(testPrisma, ws.id, 'BUSINESS');
@@ -554,7 +554,7 @@ describe('GET /api/v1/workspaces → resolvedFeatures', () => {
 
     it('lets ROLLED_BACK beat a FORCE_ENABLE pilot for regular members, once the cache is invalidated', async () => {
         const owner = await createUser();
-        const ws = await createWorkspace(owner.id);
+        const ws = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await addWorkspaceMember(ws.id, owner.id, WorkspaceRole.OWNER);
         await seedDefaultWorkspaceFeatures(testPrisma, ws.id, 'BUSINESS');
         await testPrisma.workspaceFeature.update({
@@ -619,7 +619,7 @@ describe('FeatureResolverService platform cache', () => {
 describe('PlatformService.setWorkspaceFeature overrides', () => {
     async function setup(adminOverride: 'FORCE_ENABLE' | 'FORCE_DISABLE', enabled: boolean) {
         const admin = await createUser();
-        const ws = await createWorkspace(admin.id);
+        const ws = await createWorkspace(admin.id, { features: 'PLATFORM_DEFAULTS' });
         await testPrisma.workspaceFeature.create({
             data: { workspaceId: ws.id, featureKey: 'TICKETING', enabled, adminOverride },
         });
@@ -687,7 +687,7 @@ describe('GET /api/v1/users/me → portals', () => {
     it('counts what waits on the user as a recipient, and hides a rolled-back portal', async () => {
         const provider = await createUser();
         const me = await createUser();
-        const ws = await createWorkspace(provider.id);
+        const ws = await createWorkspace(provider.id, { features: 'PLATFORM_DEFAULTS' });
         const book = await createCashbook(ws.id, provider.id);
         const item = await createInventoryItem(ws.id);
 

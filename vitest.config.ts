@@ -45,6 +45,7 @@ export default defineConfig({
                         'src/modules/workspace-branding/workspace-branding.unit.test.ts',
                         'src/core/features/feature-catalog.test.ts',
                         'src/core/features/feature-resolver.unit.test.ts',
+                        'src/core/features/feature-toggle.unit.test.ts',
                     ],
                     coverage: {
                         provider: 'v8',
@@ -75,6 +76,7 @@ export default defineConfig({
                         'src/modules/workspace-branding/workspace-branding.unit.test.ts',
                         'src/core/features/feature-catalog.test.ts',
                         'src/core/features/feature-resolver.unit.test.ts',
+                        'src/core/features/feature-toggle.unit.test.ts',
                     ],
                     globalSetup: ['src/test/global-setup.ts'],
                     setupFiles: ['src/test/setup.ts'],

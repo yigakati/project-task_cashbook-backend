@@ -9,6 +9,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { WorkspaceRole } from '@prisma/client';
 import { resetDatabase, testPrisma } from '../setup';
+// The schedulers consult the feature resolver through the root container.
+import '../container';
 import { __attendanceJobs } from '../../jobs/attendanceScheduler';
 import { addWorkspaceMember, createUser, createWorkspace } from '../factories';
 import { clearClockCache, toDateColumn } from '../../core/time/workspace-clock';

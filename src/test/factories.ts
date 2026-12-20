@@ -9,6 +9,7 @@ import { Decimal } from '@prisma/client/runtime/library';
 import { randomUUID } from 'node:crypto';
 import { testPrisma } from './setup';
 import { clockFor, toDateColumn } from '../core/time/workspace-clock';
+import { FEATURE_CATALOG } from '../core/features/feature-catalog';
 
 export const CURRENCY = 'UGX';
 
@@ -40,9 +41,43 @@ export async function enableManualContacts() {
     });
 }
 
+/**
+ * Switch every catalog feature eligible for the workspace's type ON, as saved
+ * rows — the state the Phase 1 backfill leaves a long-standing workspace in.
+ *
+ * Suites written before Dynamic Feature Control exercise modules (Inventory,
+ * Housing, Projects...) that are OFF by platform default; this keeps them
+ * testing their own module rather than the feature gate. Platform lifecycle
+ * still applies on top (WORKFORCE_HR stays hidden from regular users).
+ */
+export async function enableAllFeatures(
+    workspaceId: string,
+    type: 'PERSONAL' | 'BUSINESS' = 'BUSINESS',
+) {
+    await testPrisma.workspaceFeature.createMany({
+        data: FEATURE_CATALOG.filter((f) =>
+            type === 'PERSONAL' ? f.allowPersonal : f.allowBusiness,
+        ).map((f) => ({
+            workspaceId,
+            featureKey: f.key,
+            enabled: true,
+            source: 'SETUP_WIZARD' as const,
+        })),
+        skipDuplicates: true,
+    });
+}
+
+/**
+ * A Business workspace written straight to the database.
+ *
+ * `features` (default 'ALL'): 'ALL' saves every eligible feature ON (see
+ * enableAllFeatures); 'PLATFORM_DEFAULTS' saves no rows, so the workspace
+ * resolves to the platform defaults — what feature-control tests start from.
+ */
 export async function createWorkspace(
     ownerId: string,
     overrides: {
+        features?: 'ALL' | 'PLATFORM_DEFAULTS';
         name?: string;
         timezone?: string;
         enforceClockWindows?: boolean;
@@ -54,7 +89,7 @@ export async function createWorkspace(
         attendanceRadiusMeters?: number | null;
     } = {},
 ) {
-    return testPrisma.workspace.create({
+    const workspace = await testPrisma.workspace.create({
         data: {
             name: overrides.name ?? `Workspace ${randomUUID().slice(0, 8)}`,
             type: WorkspaceType.BUSINESS,
@@ -70,6 +105,8 @@ export async function createWorkspace(
             attendanceRadiusMeters: overrides.attendanceRadiusMeters ?? null,
         },
     });
+    if ((overrides.features ?? 'ALL') === 'ALL') await enableAllFeatures(workspace.id);
+    return workspace;
 }
 
 /** Give a user an explicit membership row. Owners do not need one. */

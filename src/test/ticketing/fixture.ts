@@ -62,7 +62,7 @@ export async function buildGate(options: GateOptions = {}): Promise<GateFixture>
     const owner = await createUser();
     const attendant = await createUser();
     const otherAttendant = await createUser();
-    const workspace = await createWorkspace(owner.id);
+    const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
 
     await addWorkspaceMember(workspace.id, attendant.id, WorkspaceRole.MEMBER);
     await addWorkspaceMember(workspace.id, otherAttendant.id, WorkspaceRole.MEMBER);
