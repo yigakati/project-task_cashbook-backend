@@ -27,7 +27,8 @@
  * somebody the ability to post money.
  */
 import { PrismaClient } from '@prisma/client';
-import { StaffTag, WorkspaceRole, FeatureKey } from '../types';
+import { StaffTag, WorkspaceRole } from '../types';
+import { isWorkspaceFeatureRowOn } from './workspace-features';
 import { WorkspacePermission, hasWorkspacePermission } from '../types/workspace-permissions';
 
 type PrismaLike = Pick<PrismaClient, 'workspaceFeature'>;
@@ -95,14 +96,14 @@ export function canAtTicketDesk(
     return ticketDeskCapabilities(role, staffTag).has(permission);
 }
 
-/** Whether a superadmin has unlocked ticketing for this organisation. */
+/** Whether ticketing is switched on for this organisation. */
 export async function isTicketingEnabled(
     prisma: PrismaLike,
     workspaceId: string,
 ): Promise<boolean> {
     const row = await prisma.workspaceFeature.findUnique({
-        where: { workspaceId_feature: { workspaceId, feature: FeatureKey.TICKETING } },
-        select: { id: true },
+        where: { workspaceId_featureKey: { workspaceId, featureKey: 'TICKETING' } },
+        select: { enabled: true, adminOverride: true },
     });
-    return row !== null;
+    return isWorkspaceFeatureRowOn(row);
 }

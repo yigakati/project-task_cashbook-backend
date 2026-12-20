@@ -20,7 +20,7 @@ import { resetDatabase, testPrisma } from '../setup';
 import { resolveService } from '../container';
 import { createUser, createWorkspace, addWorkspaceMember } from '../factories';
 import { MembersService } from '../../modules/members/members.service';
-import { WorkspaceRole, StaffTag, FeatureKey } from '../../core/types';
+import { WorkspaceRole, StaffTag } from '../../core/types';
 import { WorkspacePermission as P } from '../../core/types/workspace-permissions';
 import {
     ticketDeskCapabilities,
@@ -125,7 +125,7 @@ describe('the feature gate', () => {
         const owner = await createUser();
         const workspace = await createWorkspace(owner.id);
         await testPrisma.workspaceFeature.create({
-            data: { workspaceId: workspace.id, feature: FeatureKey.TICKETING, enabledById: owner.id },
+            data: { workspaceId: workspace.id, featureKey: 'TICKETING', enabledById: owner.id },
         });
 
         const response = await request(app)
@@ -142,7 +142,7 @@ describe('the feature gate', () => {
         const workspace = await createWorkspace(owner.id);
         await addWorkspaceMember(workspace.id, member.id, WorkspaceRole.MEMBER);
         await testPrisma.workspaceFeature.create({
-            data: { workspaceId: workspace.id, feature: FeatureKey.TICKETING, enabledById: owner.id },
+            data: { workspaceId: workspace.id, featureKey: 'TICKETING', enabledById: owner.id },
         });
 
         const response = await request(app)
@@ -162,7 +162,7 @@ describe('the feature gate', () => {
             data: { staffTag: StaffTag.TICKETING },
         });
         await testPrisma.workspaceFeature.create({
-            data: { workspaceId: workspace.id, feature: FeatureKey.TICKETING, enabledById: owner.id },
+            data: { workspaceId: workspace.id, featureKey: 'TICKETING', enabledById: owner.id },
         });
 
         const cookie = await cookieFor(attendant.id, attendant.email);
@@ -189,7 +189,7 @@ describe('the feature gate', () => {
         const workspace = await createWorkspace(owner.id);
         await addWorkspaceMember(workspace.id, member.id, WorkspaceRole.MEMBER);
         await testPrisma.workspaceFeature.create({
-            data: { workspaceId: workspace.id, feature: FeatureKey.TICKETING, enabledById: owner.id },
+            data: { workspaceId: workspace.id, featureKey: 'TICKETING', enabledById: owner.id },
         });
 
         await request(app)

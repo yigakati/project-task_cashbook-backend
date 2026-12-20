@@ -79,6 +79,8 @@ model User {
   notifications            Notification[]
   journalEntries           JournalEntry[]
   featuresEnabled          WorkspaceFeature[]       @relation("FeatureEnabler")
+  featuresUpdated          WorkspaceFeature[]       @relation("FeatureUpdater")
+  platformFeaturesEdited   PlatformFeature[]        @relation("PlatformFeatureEditor")
   ticketDaysOpened         TicketDay[]              @relation("TicketDayOpener")
   ticketDaysClosed         TicketDay[]              @relation("TicketDayCloser")
   ticketShifts             TicketShift[]            @relation("ShiftAttendant")
@@ -369,19 +371,67 @@ model WorkspaceMember {
 /// Absence of a row means the module does not exist for that org — its routes
 /// answer 404 rather than 403, so an org that was never granted ticketing does
 /// not learn it is there.
+/// A workspace's saved state for one catalog feature (src/core/features).
+///
+/// `enabled` is the workspace's own toggle; whether the feature is actually
+/// active for a caller is decided by FeatureResolverService, which also weighs
+/// the platform lifecycle, workspace type, parent features, plan and
+/// `adminOverride`. Rows are never deleted to turn a feature off.
 model WorkspaceFeature {
-  id          String     @id @default(uuid()) @db.Uuid
-  workspaceId String     @map("workspace_id") @db.Uuid
-  feature     FeatureKey
-  enabledAt   DateTime   @default(now()) @map("enabled_at")
-  enabledById String     @map("enabled_by_id") @db.Uuid
+  id                 String                 @id @default(uuid()) @db.Uuid
+  workspaceId        String                 @map("workspace_id") @db.Uuid
+  featureKey         String                 @map("feature_key")
+  enabled            Boolean                @default(true)
+  source             WorkspaceFeatureSource @default(DEFAULT)
+  adminOverride      FeatureAdminOverride   @default(NONE) @map("admin_override")
+  autoUnlockedReason String?                @map("auto_unlocked_reason")
+  enabledAt          DateTime               @default(now()) @map("enabled_at")
+  /// Null for system-seeded defaults and migrations where no person acted.
+  enabledById        String?                @map("enabled_by_id") @db.Uuid
+  disabledAt         DateTime?              @map("disabled_at")
+  updatedById        String?                @map("updated_by_id") @db.Uuid
+  updatedAt          DateTime               @updatedAt @map("updated_at")
 
-  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  enabledBy User      @relation("FeatureEnabler", fields: [enabledById], references: [id])
+  workspace Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  feature   PlatformFeature @relation(fields: [featureKey], references: [key], onDelete: Restrict)
+  enabledBy User?           @relation("FeatureEnabler", fields: [enabledById], references: [id], onDelete: SetNull)
+  updatedBy User?           @relation("FeatureUpdater", fields: [updatedById], references: [id], onDelete: SetNull)
 
-  @@unique([workspaceId, feature])
+  @@unique([workspaceId, featureKey])
   @@index([workspaceId])
+  @@index([featureKey, enabled])
   @@map("workspace_features")
+}
+
+/// Platform-wide catalog and lifecycle control for every top-level feature
+/// and sub-feature. Rows are seeded from FEATURE_CATALOG and then owned by
+/// platform admins: the bootstrap only inserts missing keys, never overwrites.
+model PlatformFeature {
+  key             String                @id
+  parentKey       String?               @map("parent_key")
+  lifecycle       FeatureLifecycle      @default(PUBLISHED)
+  activationMode  FeatureActivationMode @default(SELF_SERVE) @map("activation_mode")
+  allowPersonal   Boolean               @default(false) @map("allow_personal")
+  allowBusiness   Boolean               @default(true) @map("allow_business")
+  defaultPersonal Boolean               @default(false) @map("default_personal")
+  defaultBusiness Boolean               @default(false) @map("default_business")
+  minPlan         SubscriptionPlan      @default(FREE) @map("min_plan")
+  statusMessage   String?               @map("status_message")
+  rollbackReason  String?               @map("rollback_reason")
+  publishedAt     DateTime?             @map("published_at")
+  unpublishedAt   DateTime?             @map("unpublished_at")
+  updatedById     String?               @map("updated_by_id") @db.Uuid
+  createdAt       DateTime              @default(now()) @map("created_at")
+  updatedAt       DateTime              @updatedAt @map("updated_at")
+
+  parent            PlatformFeature?   @relation("FeatureHierarchy", fields: [parentKey], references: [key], onDelete: Restrict)
+  children          PlatformFeature[]  @relation("FeatureHierarchy")
+  updatedBy         User?              @relation("PlatformFeatureEditor", fields: [updatedById], references: [id], onDelete: SetNull)
+  workspaceFeatures WorkspaceFeature[]
+
+  @@index([parentKey])
+  @@index([lifecycle])
+  @@map("platform_features")
 }
 
 // ─── Cashbook ──────────────────────────────────────────
@@ -1479,8 +1529,36 @@ enum StaffTag {
 /// Generic rather than a boolean column on Workspace so the next gated module
 /// reuses the mechanism instead of adding another migration, and so there is a
 /// record of who unlocked what and when.
-enum FeatureKey {
-  TICKETING
+/// Platform lifecycle of a catalog feature (docs/feature-control-architecture.md §4).
+enum FeatureLifecycle {
+  HIDDEN
+  COMING_SOON
+  BETA
+  PUBLISHED
+  ROLLED_BACK
+}
+
+enum FeatureActivationMode {
+  CORE_LOCKED
+  SELF_SERVE
+  ADMIN_GRANT_ONLY
+}
+
+enum WorkspaceFeatureSource {
+  DEFAULT
+  SETUP_WIZARD
+  USER_TOGGLE
+  DEPENDENCY_AUTO
+  AUTO_UNLOCK
+  MIGRATION_DATA
+  ADMIN_OVERRIDE
+  ADMIN_PREVIEW_TOGGLE
+}
+
+enum FeatureAdminOverride {
+  NONE
+  FORCE_ENABLE
+  FORCE_DISABLE
 }
 
 enum EntryType {

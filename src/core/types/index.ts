@@ -106,11 +106,6 @@ export enum StaffTag {
     OTHER = 'OTHER',
 }
 
-/** Modules a superadmin unlocks per organisation. */
-export enum FeatureKey {
-    TICKETING = 'TICKETING',
-}
-
 // ─── Cashbook Types ────────────────────────────────────
 export enum CashbookRole {
     PRIMARY_ADMIN = 'PRIMARY_ADMIN',
@@ -215,6 +210,11 @@ export enum AuditAction {
     WORKSPACE_UPDATED = 'WORKSPACE_UPDATED',
     /** Logo or accent colour changed via /workspaces/:id/branding. */
     WORKSPACE_BRANDING_UPDATED = 'WORKSPACE_BRANDING_UPDATED',
+    PLATFORM_FEATURE_UPDATED = 'PLATFORM_FEATURE_UPDATED',
+    PLATFORM_FEATURE_PUBLISHED = 'PLATFORM_FEATURE_PUBLISHED',
+    PLATFORM_FEATURE_ROLLED_BACK = 'PLATFORM_FEATURE_ROLLED_BACK',
+    WORKSPACE_FEATURE_OVERRIDE_SET = 'WORKSPACE_FEATURE_OVERRIDE_SET',
+    WORKSPACE_FEATURE_AUTO_UNLOCKED = 'WORKSPACE_FEATURE_AUTO_UNLOCKED',
     WORKSPACE_DELETED = 'WORKSPACE_DELETED',
     MEMBER_INVITED = 'MEMBER_INVITED',
     MEMBER_IMPORTED = 'MEMBER_IMPORTED',

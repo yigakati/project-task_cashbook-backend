@@ -8,7 +8,9 @@ import { injectable, inject } from 'tsyringe';
 import { PrismaClient, ReferralStatus } from '@prisma/client';
 import { superAdminEmails } from '../../config';
 import { AppError, NotFoundError } from '../../core/errors/AppError';
-import { AuditAction, FeatureKey, WorkspaceType } from '../../core/types';
+import { AuditAction, WorkspaceType } from '../../core/types';
+import type { FeatureKeyId } from '../../core/features/feature-catalog';
+import { LEGACY_FEATURE_SELECT, toLegacyFeatureList } from '../../core/authz/workspace-features';
 import { logger } from '../../utils/logger';
 import { generateUniqueReferralCode } from '../referrals/referrals.helpers';
 
@@ -227,7 +229,7 @@ export class PlatformService {
                     id: true, name: true, type: true, defaultCurrency: true,
                     isActive: true, createdAt: true,
                     revenueBasis: true, inventoryValuation: true,
-                    features: { select: { feature: true, enabledAt: true } },
+                    features: { select: LEGACY_FEATURE_SELECT },
                     owner: { select: { id: true, email: true, firstName: true, lastName: true } },
                     _count: {
                         select: { members: true, cashbooks: true, accounts: true, journalEntries: true },
@@ -239,7 +241,12 @@ export class PlatformService {
             }),
         ]);
 
-        return { data, total, page: params.page, limit: params.limit };
+        return {
+            data: data.map((w) => ({ ...w, features: toLegacyFeatureList(w.features) })),
+            total,
+            page: params.page,
+            limit: params.limit,
+        };
     }
 
     /**
@@ -257,7 +264,7 @@ export class PlatformService {
      */
     async setWorkspaceFeature(params: {
         workspaceId: string;
-        feature: FeatureKey;
+        feature: FeatureKeyId;
         enabled: boolean;
         actorId: string;
     }) {
@@ -285,7 +292,7 @@ export class PlatformService {
          * Disabling is always allowed, so a flag set before this rule existed
          * can still be cleared.
          */
-        const businessOnly: FeatureKey[] = [FeatureKey.TICKETING];
+        const businessOnly: FeatureKeyId[] = ['TICKETING'];
         if (params.enabled
             && businessOnly.includes(params.feature)
             && workspace.type !== WorkspaceType.BUSINESS) {
@@ -296,52 +303,79 @@ export class PlatformService {
             );
         }
 
-        if (params.enabled) {
-            await this.prisma.workspaceFeature.upsert({
-                where: {
-                    workspaceId_feature: {
-                        workspaceId: params.workspaceId,
-                        feature: params.feature,
-                    },
-                },
-                // Already on stays on, with its original grant intact: re-enabling
-                // should not rewrite who first turned it on.
-                update: {},
-                create: {
-                    workspaceId: params.workspaceId,
-                    feature: params.feature,
-                    enabledById: params.actorId,
-                },
+        /*
+         * Turning a feature off flips `enabled` rather than deleting the row:
+         * rows now also carry seeded defaults, overrides and provenance, and a
+         * delete would lose all of it.
+         *
+         * An explicit enable/disable from the console is the latest word, so
+         * it also lifts the one override that would contradict it (enabling
+         * lifts FORCE_DISABLE, disabling lifts FORCE_ENABLE). It never sets an
+         * override, and never lifts the one that agrees with it.
+         */
+        const key = { workspaceId: params.workspaceId, featureKey: params.feature };
+        const contradicting = params.enabled ? 'FORCE_DISABLE' : 'FORCE_ENABLE';
+        await this.prisma.$transaction(async (tx) => {
+            const existing = await tx.workspaceFeature.findUnique({
+                where: { workspaceId_featureKey: key },
+                select: { enabled: true, adminOverride: true },
             });
-        } else {
-            await this.prisma.workspaceFeature.deleteMany({
-                where: { workspaceId: params.workspaceId, feature: params.feature },
-            });
-        }
+            const liftedOverride = existing?.adminOverride === contradicting ? contradicting : null;
 
-        await this.prisma.auditLog.create({
-            data: {
-                userId: params.actorId,
-                workspaceId: params.workspaceId,
-                action: params.enabled
-                    ? AuditAction.WORKSPACE_FEATURE_ENABLED
-                    : AuditAction.WORKSPACE_FEATURE_DISABLED,
-                resource: 'workspace_feature',
-                resourceId: params.workspaceId,
-                details: {
-                    feature: params.feature,
-                    workspaceName: workspace.name,
-                    platformAction: AuditAction.ADMIN_WORKSPACE_ACTION,
-                } as any,
-            },
+            if (params.enabled && !existing) {
+                await tx.workspaceFeature.create({
+                    data: {
+                        ...key,
+                        enabled: true,
+                        source: 'ADMIN_OVERRIDE',
+                        enabledById: params.actorId,
+                        updatedById: params.actorId,
+                    },
+                });
+            } else if (existing && (existing.enabled !== params.enabled || liftedOverride)) {
+                const now = new Date();
+                await tx.workspaceFeature.update({
+                    where: { workspaceId_featureKey: key },
+                    data: {
+                        enabled: params.enabled,
+                        source: 'ADMIN_OVERRIDE',
+                        updatedById: params.actorId,
+                        ...(liftedOverride ? { adminOverride: 'NONE' as const } : {}),
+                        // Already on keeps its original grant: re-enabling
+                        // does not rewrite who first turned it on.
+                        ...(params.enabled && !existing.enabled
+                            ? { enabledAt: now, enabledById: params.actorId, disabledAt: null }
+                            : {}),
+                        ...(!params.enabled && existing.enabled ? { disabledAt: now } : {}),
+                    },
+                });
+            }
+
+            await tx.auditLog.create({
+                data: {
+                    userId: params.actorId,
+                    workspaceId: params.workspaceId,
+                    action: params.enabled
+                        ? AuditAction.WORKSPACE_FEATURE_ENABLED
+                        : AuditAction.WORKSPACE_FEATURE_DISABLED,
+                    resource: 'workspace_feature',
+                    resourceId: params.workspaceId,
+                    details: {
+                        feature: params.feature,
+                        workspaceName: workspace.name,
+                        platformAction: AuditAction.ADMIN_WORKSPACE_ACTION,
+                        ...(liftedOverride ? { liftedOverride } : {}),
+                    } as any,
+                },
+            });
         });
 
         const features = await this.prisma.workspaceFeature.findMany({
             where: { workspaceId: params.workspaceId },
-            select: { feature: true, enabledAt: true },
+            select: LEGACY_FEATURE_SELECT,
         });
 
-        return { workspaceId: params.workspaceId, features };
+        return { workspaceId: params.workspaceId, features: toLegacyFeatureList(features) };
     }
 
 
