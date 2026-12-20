@@ -14,6 +14,7 @@ import {
 } from '../../core/features/feature-catalog';
 import { SYSTEM_ACTOR } from '../../core/features/feature-resolution';
 import { FeatureResolverService } from '../../core/features/feature-resolver.service';
+import { catalogMeta } from '../workspace-features/workspace-features.service';
 import type {
     UpdatePlatformFeatureDto,
     WorkspaceFeatureOverrideDto,
@@ -236,6 +237,29 @@ export class PlatformFeaturesService {
                       ].filter(Boolean).join(' '),
                   }
                 : {}),
+        };
+    }
+
+    /**
+     * Inspect every catalog feature for one workspace as regular members see it
+     * (`SYSTEM_ACTOR`), alongside its saved toggle, admin override, lifecycle,
+     * and catalog metadata for the Platform Workspaces overrides drawer.
+     */
+    async getWorkspaceFeatures(workspaceId: string) {
+        const workspace = await this.prisma.workspace.findUnique({
+            where: { id: workspaceId },
+            select: { id: true, name: true, type: true, isActive: true },
+        });
+        if (!workspace) throw new NotFoundError('Workspace');
+
+        const resolved = await this.resolver.resolveWorkspaceFeatures(workspaceId, SYSTEM_ACTOR);
+        return {
+            workspaceId: workspace.id,
+            workspaceName: workspace.name,
+            workspaceType: workspace.type,
+            isActive: workspace.isActive,
+            features: FEATURE_CATALOG.map((d) => resolved[d.key]),
+            catalogMeta: catalogMeta(),
         };
     }
 

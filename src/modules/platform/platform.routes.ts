@@ -31,16 +31,6 @@ router.patch('/users/:userId/toggle-status', controller.toggleUserStatus.bind(co
 
 router.get('/workspaces', controller.listWorkspaces.bind(controller) as any);
 
-// A platform override on one organisation's feature: `{ featureKey,
-// adminOverride, reason? }` for any toggleable feature, or the original
-// `{ feature: 'TICKETING', enabled }` the current console still sends.
-router.patch(
-    '/workspaces/:workspaceId/features',
-    validate(uuidParams('workspaceId'), 'params'),
-    validate(setWorkspaceFeatureSchema),
-    controller.setWorkspaceFeature.bind(controller) as any,
-);
-
 // ─── Feature catalog (docs §5.4) ───────────────────────
 const features = () => container.resolve(PlatformFeaturesService);
 const handle =
@@ -53,6 +43,22 @@ const handle =
             next(error);
         }
     };
+
+router.get(
+    '/workspaces/:workspaceId/features',
+    validate(uuidParams('workspaceId'), 'params'),
+    handle((req) => features().getWorkspaceFeatures(req.params.workspaceId as string)),
+);
+
+// A platform override on one organisation's feature: `{ featureKey,
+// adminOverride, reason? }` for any toggleable feature, or the original
+// `{ feature: 'TICKETING', enabled }` the current console still sends.
+router.patch(
+    '/workspaces/:workspaceId/features',
+    validate(uuidParams('workspaceId'), 'params'),
+    validate(setWorkspaceFeatureSchema),
+    controller.setWorkspaceFeature.bind(controller) as any,
+);
 
 router.get('/features', handle(() => features().listPlatformFeatures()));
 router.patch(

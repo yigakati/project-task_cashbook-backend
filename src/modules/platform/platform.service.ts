@@ -242,7 +242,17 @@ export class PlatformService {
         ]);
 
         return {
-            data: data.map((w) => ({ ...w, features: toLegacyFeatureList(w.features) })),
+            data: data.map((w) => ({
+                ...w,
+                features: toLegacyFeatureList(w.features),
+                featureOverrides: w.features
+                    .filter((f) => f.adminOverride !== 'NONE')
+                    .map((f) => ({
+                        featureKey: f.featureKey,
+                        adminOverride: f.adminOverride,
+                        enabled: f.enabled,
+                    })),
+            })),
             total,
             page: params.page,
             limit: params.limit,
