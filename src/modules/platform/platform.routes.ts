@@ -11,8 +11,12 @@ import { uuidParams } from '../../middlewares/uuidParam';
 import {
     setWorkspaceFeatureSchema,
     setReferralAgentSchema,
+    updatePlatformFeatureSchema,
     updatePlatformSettingsSchema,
 } from './platform.dto';
+import { PlatformFeaturesService } from './platform-features.service';
+import { AuthenticatedRequest } from '../../core/types';
+import { NextFunction, RequestHandler, Response } from 'express';
 
 const router = Router();
 const controller = container.resolve(PlatformController);
@@ -27,13 +31,42 @@ router.patch('/users/:userId/toggle-status', controller.toggleUserStatus.bind(co
 
 router.get('/workspaces', controller.listWorkspaces.bind(controller) as any);
 
-// Unlocking a module for one organisation. The only write this module has ever
-// had against a workspace — everything else here is read-only by design.
+// A platform override on one organisation's feature: `{ featureKey,
+// adminOverride, reason? }` for any toggleable feature, or the original
+// `{ feature: 'TICKETING', enabled }` the current console still sends.
 router.patch(
     '/workspaces/:workspaceId/features',
     validate(uuidParams('workspaceId'), 'params'),
     validate(setWorkspaceFeatureSchema),
     controller.setWorkspaceFeature.bind(controller) as any,
+);
+
+// ─── Feature catalog (docs §5.4) ───────────────────────
+const features = () => container.resolve(PlatformFeaturesService);
+const handle =
+    (fn: (req: AuthenticatedRequest) => Promise<unknown>, message?: string): RequestHandler =>
+    async (req, res: Response, next: NextFunction) => {
+        try {
+            const data = await fn(req as AuthenticatedRequest);
+            res.json({ success: true, ...(message ? { message } : {}), data });
+        } catch (error) {
+            next(error);
+        }
+    };
+
+router.get('/features', handle(() => features().listPlatformFeatures()));
+router.patch(
+    '/features/:featureKey',
+    validate(updatePlatformFeatureSchema),
+    handle(
+        (req) =>
+            features().updatePlatformFeature(
+                req.params.featureKey as string,
+                req.body,
+                req.user.userId,
+            ),
+        'Feature updated',
+    ),
 );
 
 // ─── Platform-wide settings ────────────────────────────

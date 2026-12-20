@@ -1,4 +1,5 @@
-import { injectable } from 'tsyringe';
+import { container, injectable } from 'tsyringe';
+import { PlatformFeaturesService } from './platform-features.service';
 import { Response, NextFunction } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import { PlatformService } from './platform.service';
@@ -91,6 +92,21 @@ export class PlatformController {
         req: AuthenticatedRequest, res: Response, next: NextFunction,
     ): Promise<void> {
         try {
+            if ('featureKey' in req.body) {
+                const data = await container
+                    .resolve(PlatformFeaturesService)
+                    .setWorkspaceFeatureOverride(
+                        req.params.workspaceId as string,
+                        req.body,
+                        req.user.userId,
+                    );
+                res.status(StatusCodes.OK).json({
+                    success: true,
+                    message: `${data.featureKey} override set to ${data.adminOverride}`,
+                    data,
+                });
+                return;
+            }
             const data = await this.service.setWorkspaceFeature({
                 workspaceId: req.params.workspaceId as string,
                 feature: req.body.feature,

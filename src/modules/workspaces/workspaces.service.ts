@@ -1,12 +1,19 @@
 import { injectable, inject } from 'tsyringe';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
+import type { z } from 'zod';
 import { WorkspacesRepository } from './workspaces.repository';
-import { NotFoundError, AuthorizationError, AppError } from '../../core/errors/AppError';
+import {
+    NotFoundError,
+    AuthorizationError,
+    AppError,
+    DetailedAppError,
+} from '../../core/errors/AppError';
 import { WorkspaceType, WorkspaceRole, AuditAction } from '../../core/types';
-import { CreateWorkspaceDto, UpdateWorkspaceDto } from './workspaces.dto';
+import { CreateWorkspaceDto, UpdateWorkspaceDto, quickSetupSchema } from './workspaces.dto';
 import { assertSupportedBaseCurrency } from '../../core/finance';
 import { config } from '../../config';
-import { businessWorkspaceLimit, ownedBusinessWorkspaces } from '../../core/billing/entitlements';
+import { businessWorkspaceLimit, ownedBusinessWorkspaces, planOf } from '../../core/billing/entitlements';
+import { invoiceDesignAccess, invoiceTemplate } from '../invoicing/invoice-templates';
 import {
     provisionWorkspaceAccounting,
     seedDefaultWalletAccounts,
@@ -14,6 +21,19 @@ import {
 } from '../../core/ledger/coa.seed';
 import { seedDefaultWorkspaceFeatures } from '../../core/features/workspace-feature-seed';
 import { FeatureResolverService } from '../../core/features/feature-resolver.service';
+import type { FeatureActor } from '../../core/features/feature-resolution';
+import type { FeatureKeyId } from '../../core/features/feature-catalog';
+import { planSetupSelection } from '../../core/features/feature-toggle';
+import { provisionTicketDeskWithin } from '../ticketing/ticketing-config.service';
+
+type QuickSetupDto = z.infer<typeof quickSetupSchema>;
+
+/** The feature each quick-setup card belongs to (branding is core). */
+const QUICK_SETUP_FEATURES: Partial<Record<keyof QuickSetupDto, FeatureKeyId>> = {
+    invoicing: 'INVOICING',
+    ticketing: 'TICKETING',
+    attendance: 'TIME_ATTENDANCE',
+};
 import { toLegacyFeatureList } from '../../core/authz/workspace-features';
 
 @injectable()
@@ -32,17 +52,12 @@ export class WorkspacesService {
      * All workspaces are resolved together — one cached platform read and at
      * most one plan query — never once per workspace.
      */
-    async getUserWorkspaces(userId: string, claimsSuperAdmin = false) {
-        const [{ owned, member }, isSuperAdmin] = await Promise.all([
-            this.workspacesRepository.findUserWorkspaces(userId),
-            // The JWT claim can outlive a revoked grant, so elevation is
-            // re-checked against the database; a non-admin claim costs nothing.
-            claimsSuperAdmin
-                ? this.prisma.user
-                      .findUnique({ where: { id: userId }, select: { isSuperAdmin: true } })
-                      .then((u) => u?.isSuperAdmin === true)
-                : Promise.resolve(false),
-        ]);
+    async getUserWorkspaces(userId: string, verifiedSuperAdmin = false) {
+        // `verifiedSuperAdmin` must come from the database (isSuperAdmin &&
+        // isActive), never the JWT claim — the controller passes the
+        // per-request verified actor (middlewares/requireFeature.ts).
+        const isSuperAdmin = verifiedSuperAdmin;
+        const { owned, member } = await this.workspacesRepository.findUserWorkspaces(userId);
 
         // An owner is also an OWNER member, so a workspace can be in both
         // lists; resolve each one once.
@@ -70,7 +85,21 @@ export class WorkspacesService {
         return workspace;
     }
 
-    async createBusinessWorkspace(userId: string, dto: CreateWorkspaceDto) {
+    /**
+     * Create a Business workspace — the minimal `{ name, type, defaultCurrency }`
+     * exactly as before, or the Business Setup Wizard's full request (docs
+     * §5.3): timezone, profile, the starting feature selection and the quick
+     * setup cards, all in one transaction, so a refused card or an invalid
+     * selection leaves nothing behind.
+     *
+     * `actor` is the caller with a DB-verified superadmin flag; only a
+     * superadmin may select unpublished features (as explicit previews).
+     */
+    async createBusinessWorkspace(
+        userId: string,
+        dto: CreateWorkspaceDto,
+        actor: FeatureActor = { userId, isSuperAdmin: false },
+    ) {
         const defaultCurrency = assertSupportedBaseCurrency(dto.defaultCurrency || 'UGX');
         const workspace = await this.prisma.$transaction(async (tx) => {
             if (config.PLAN_LIMITS_ENFORCED) {
@@ -97,6 +126,7 @@ export class WorkspacesService {
                     type: WorkspaceType.BUSINESS,
                     ownerId: userId,
                     defaultCurrency,
+                    ...(dto.timezone ? { timezone: dto.timezone } : {}),
                 },
                 include: {
                     owner: {
@@ -114,8 +144,16 @@ export class WorkspacesService {
                 },
             });
 
-            // Saved feature state from the platform defaults for a business.
-            await seedDefaultWorkspaceFeatures(tx, ws.id, WorkspaceType.BUSINESS);
+            // Saved feature state: the wizard's selection when one is sent,
+            // otherwise the platform defaults for a business (older clients).
+            if (dto.selectedFeatures) {
+                await this.seedSelectedFeatures(tx, ws.id, userId, actor, dto.selectedFeatures);
+            } else {
+                await seedDefaultWorkspaceFeatures(tx, ws.id, WorkspaceType.BUSINESS);
+            }
+            if (dto.quickSetup) {
+                await this.assertQuickSetupSelected(tx, ws.id, actor, dto.quickSetup);
+            }
 
             // The workspace's own identity — who it is when it appears in
             // someone else's books, and the issuer half of its invoices.
@@ -125,11 +163,15 @@ export class WorkspacesService {
             // as a contact immediately instead of stopping at a form. The
             // email is a starting point the org can change to a proper
             // billing address whenever it has one.
+            const profile = dto.profile ?? {};
             await tx.workspaceProfile.create({
                 data: {
+                    ...Object.fromEntries(
+                        Object.entries(profile).map(([k, v]) => [k, v === '' ? null : v]),
+                    ),
                     workspaceId: ws.id,
                     displayName: dto.name,
-                    email: ws.owner?.email ?? null,
+                    email: profile.email || (ws.owner?.email ?? null),
                 },
             });
 
@@ -145,6 +187,10 @@ export class WorkspacesService {
             await seedDefaultWalletAccounts(tx, ws.id, defaultCurrency, userId);
             await seedDefaultCashbook(tx, ws.id, defaultCurrency, userId);
 
+            if (dto.quickSetup) {
+                await this.applyQuickSetup(tx, ws.id, defaultCurrency, userId, dto.quickSetup);
+            }
+
             await tx.auditLog.create({
                 data: {
                     userId,
@@ -152,14 +198,139 @@ export class WorkspacesService {
                     action: AuditAction.WORKSPACE_CREATED,
                     resource: 'workspace',
                     resourceId: ws.id,
-                    details: { name: dto.name, defaultCurrency } as any,
+                    details: {
+                        name: dto.name,
+                        defaultCurrency,
+                        ...(dto.selectedFeatures ? { selectedFeatures: dto.selectedFeatures } : {}),
+                        ...(dto.quickSetup ? { quickSetup: Object.keys(dto.quickSetup) } : {}),
+                    } as any,
                 },
             });
 
             return ws;
         });
 
-        return workspace;
+        const resolvedFeatures = await this.featureResolver.resolveWorkspaceFeatures(
+            workspace.id,
+            actor,
+        );
+        return { ...workspace, resolvedFeatures };
+    }
+
+    /** The wizard's selection, validated by the pure planner, as saved rows. */
+    private async seedSelectedFeatures(
+        tx: Prisma.TransactionClient,
+        workspaceId: string,
+        userId: string,
+        actor: FeatureActor,
+        selected: string[],
+    ) {
+        const platform = await this.featureResolver.getPlatformFeatures(tx);
+        const resolved = (
+            await this.featureResolver.resolveForWorkspaces(
+                [{ id: workspaceId, type: WorkspaceType.BUSINESS, ownerId: userId, features: [] }],
+                actor,
+                tx,
+            )
+        ).get(workspaceId)!;
+        const writes = planSetupSelection(
+            {
+                workspaceType: 'BUSINESS',
+                platform,
+                rows: new Map(),
+                resolved,
+                isSuperAdmin: actor.isSuperAdmin,
+            },
+            selected,
+        );
+        const now = new Date();
+        await tx.workspaceFeature.createMany({
+            data: writes.map((w) => ({
+                workspaceId,
+                featureKey: w.key,
+                enabled: w.enabled,
+                source: w.source,
+                enabledAt: now,
+                enabledById: w.enabled ? userId : null,
+                disabledAt: w.enabled ? null : now,
+                updatedById: userId,
+            })),
+        });
+    }
+
+    /**
+     * A quick-setup card is only for a feature the workspace now has on: a
+     * card for one that is not selected is refused, never applied quietly.
+     */
+    private async assertQuickSetupSelected(
+        tx: Prisma.TransactionClient,
+        workspaceId: string,
+        actor: FeatureActor,
+        quickSetup: QuickSetupDto,
+    ) {
+        const features = await this.featureResolver.resolveWorkspaceFeatures(workspaceId, actor, tx);
+        for (const [section, feature] of Object.entries(QUICK_SETUP_FEATURES)) {
+            if (quickSetup[section as keyof QuickSetupDto] && !features[feature].enabled) {
+                throw new DetailedAppError(
+                    `Quick setup for ${section} needs ${feature} to be selected.`,
+                    400,
+                    'QUICK_SETUP_FEATURE_NOT_SELECTED',
+                    { section, feature },
+                );
+            }
+        }
+    }
+
+    private async applyQuickSetup(
+        tx: Prisma.TransactionClient,
+        workspaceId: string,
+        defaultCurrency: string,
+        userId: string,
+        quickSetup: QuickSetupDto,
+    ) {
+        // A premium template takes the same entitlement as choosing it in
+        // invoice settings (InvoicingService.assertDesignAccess): the wizard
+        // is not a way around the plan. The owner is the creator.
+        const template = quickSetup.invoicing?.template;
+        if (template && invoiceTemplate(template).tier === 'premium') {
+            const { plan } = await planOf(tx, userId);
+            const access = invoiceDesignAccess(config.NODE_ENV, config.INVOICE_SUBSCRIPTIONS_ACTIVE, plan);
+            if (!access.premiumTemplatesAllowed) {
+                throw new AppError(
+                    'A paid workspace-owner plan is required to select this premium template.',
+                    403,
+                    'PREMIUM_TEMPLATE_REQUIRED',
+                );
+            }
+        }
+
+        // Branding (core) and invoice defaults share InvoiceSettings.
+        const invoiceSettings = {
+            ...(quickSetup.branding?.accentColor ? { accentColor: quickSetup.branding.accentColor } : {}),
+            ...(quickSetup.invoicing ?? {}),
+        };
+        if (Object.keys(invoiceSettings).length) {
+            await tx.invoiceSettings.upsert({
+                where: { workspaceId },
+                create: { workspaceId, ...invoiceSettings },
+                update: invoiceSettings,
+            });
+        }
+
+        if (quickSetup.attendance && Object.keys(quickSetup.attendance).length) {
+            await tx.attendanceSettings.upsert({
+                where: { workspaceId },
+                create: { workspaceId, ...quickSetup.attendance },
+                update: quickSetup.attendance,
+            });
+        }
+
+        if (quickSetup.ticketing?.provisionDefaultDesk) {
+            await provisionTicketDeskWithin(tx, workspaceId, defaultCurrency, userId, {
+                cashbookName: quickSetup.ticketing.gateCashbookName,
+                categoryName: quickSetup.ticketing.revenueCategoryName,
+            });
+        }
     }
 
     async updateWorkspace(workspaceId: string, userId: string, dto: UpdateWorkspaceDto) {

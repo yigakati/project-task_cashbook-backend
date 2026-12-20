@@ -7,7 +7,7 @@
  * be two taps.
  */
 import { injectable, inject } from 'tsyringe';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { AppError, NotFoundError, ConflictError } from '../../core/errors/AppError';
 import { AuditAction } from '../../core/types';
 import { toDecimal } from '../../core/finance/money';
@@ -135,68 +135,9 @@ export class TicketingConfigService {
             throw new ConflictError('Ticketing already has a book. Change it in settings instead.');
         }
 
-        return this.prisma.$transaction(async (tx) => {
-            // Seeds the chart of accounts if it is somehow absent, and is a no-op
-            // when it is not — the same call workspace creation makes.
-            await provisionWorkspaceAccounting(tx, workspaceId, workspace.defaultCurrency);
-
-            const cashbook = await tx.cashbook.create({
-                data: {
-                    workspaceId,
-                    name: dto.cashbookName,
-                    description: 'Gate takings. Entries here are posted by the ticket desk.',
-                    currency: workspace.defaultCurrency,
-                },
-            });
-
-            // This book's private "unallocated book cash" account, exactly as
-            // CashbooksService.create provisions one. Without it the book cannot
-            // post a journal, and the first sale of the night would fail.
-            await ensureCashbookLedgerAccount(tx, {
-                id: cashbook.id,
-                workspaceId,
-                name: cashbook.name,
-                currency: cashbook.currency,
-            });
-
-            const category = await tx.category.upsert({
-                where: { workspaceId_name: { workspaceId, name: dto.categoryName } },
-                update: {},
-                create: { workspaceId, name: dto.categoryName, color: '#6366f1' },
-            });
-
-            const settings = await tx.ticketSettings.upsert({
-                where: { workspaceId },
-                create: {
-                    workspaceId,
-                    cashbookId: cashbook.id,
-                    revenueCategoryId: category.id,
-                    isConfigured: true,
-                },
-                update: {
-                    cashbookId: cashbook.id,
-                    revenueCategoryId: category.id,
-                    isConfigured: true,
-                },
-            });
-
-            await tx.auditLog.create({
-                data: {
-                    userId,
-                    workspaceId,
-                    action: AuditAction.TICKET_SETTINGS_UPDATED,
-                    resource: 'ticket_settings',
-                    resourceId: settings.id,
-                    details: {
-                        provisioned: true,
-                        cashbookId: cashbook.id,
-                        categoryId: category.id,
-                    } as any,
-                },
-            });
-
-            return { settings, cashbook, category };
-        });
+        return this.prisma.$transaction((tx) =>
+            provisionTicketDeskWithin(tx, workspaceId, workspace.defaultCurrency, userId, dto),
+        );
     }
 
     // ─── Sessions ─────────────────────────────────────
@@ -455,4 +396,78 @@ export class TicketingConfigService {
             data: { userId, workspaceId, action, resource, resourceId, details: details as any },
         });
     }
+}
+
+/**
+ * The gate cashbook, revenue category and settings, inside a transaction the
+ * caller owns — so the Business Setup Wizard can provision a desk in the same
+ * transaction that creates the workspace. Authority is the caller's to check.
+ */
+export async function provisionTicketDeskWithin(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    defaultCurrency: string,
+    userId: string,
+    dto: { cashbookName: string; categoryName: string },
+) {
+    // Seeds the chart of accounts if it is somehow absent, and is a no-op
+    // when it is not — the same call workspace creation makes.
+    await provisionWorkspaceAccounting(tx, workspaceId, defaultCurrency);
+
+    const cashbook = await tx.cashbook.create({
+        data: {
+            workspaceId,
+            name: dto.cashbookName,
+            description: 'Gate takings. Entries here are posted by the ticket desk.',
+            currency: defaultCurrency,
+        },
+    });
+
+    // This book's private "unallocated book cash" account, exactly as
+    // CashbooksService.create provisions one. Without it the book cannot
+    // post a journal, and the first sale of the night would fail.
+    await ensureCashbookLedgerAccount(tx, {
+        id: cashbook.id,
+        workspaceId,
+        name: cashbook.name,
+        currency: cashbook.currency,
+    });
+
+    const category = await tx.category.upsert({
+        where: { workspaceId_name: { workspaceId, name: dto.categoryName } },
+        update: {},
+        create: { workspaceId, name: dto.categoryName, color: '#6366f1' },
+    });
+
+    const settings = await tx.ticketSettings.upsert({
+        where: { workspaceId },
+        create: {
+            workspaceId,
+            cashbookId: cashbook.id,
+            revenueCategoryId: category.id,
+            isConfigured: true,
+        },
+        update: {
+            cashbookId: cashbook.id,
+            revenueCategoryId: category.id,
+            isConfigured: true,
+        },
+    });
+
+    await tx.auditLog.create({
+        data: {
+            userId,
+            workspaceId,
+            action: AuditAction.TICKET_SETTINGS_UPDATED,
+            resource: 'ticket_settings',
+            resourceId: settings.id,
+            details: {
+                provisioned: true,
+                cashbookId: cashbook.id,
+                categoryId: category.id,
+            } as any,
+        },
+    });
+
+    return { settings, cashbook, category };
 }

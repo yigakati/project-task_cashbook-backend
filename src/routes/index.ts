@@ -4,6 +4,10 @@ import authRoutes from '../modules/auth/auth.routes';
 import usersRoutes from '../modules/users/users.routes';
 import workspacesRoutes from '../modules/workspaces/workspaces.routes';
 import { workspaceBrandingRouter } from '../modules/workspace-branding/workspace-branding.routes';
+import {
+    featuresRouter,
+    workspaceFeaturesRouter,
+} from '../modules/workspace-features/workspace-features.routes';
 import membersRoutes from '../modules/members/members.routes';
 import cashbooksRoutes from '../modules/cashbooks/cashbooks.routes';
 import entriesRoutes from '../modules/entries/entries.routes';
@@ -74,6 +78,8 @@ router.use('/users', usersRoutes);
 router.use('/workspaces', workspacesRoutes);
 // Core branding (logo + accent) — UPDATE_WORKSPACE, independent of invoicing.
 router.use('/workspaces/:workspaceId/branding', workspaceBrandingRouter);
+router.use('/workspaces/:workspaceId/features', workspaceFeaturesRouter);
+router.use('/features', featuresRouter);
 router.use('/workspaces/:workspaceId/members', membersRoutes);
 router.use('/workspaces/:workspaceId/account-types', accountTypesRoutes);
 router.use('/workspaces/:workspaceId/account-categories', accountCategoriesRoutes);
