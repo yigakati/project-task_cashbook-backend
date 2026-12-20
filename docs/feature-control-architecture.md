@@ -604,10 +604,17 @@ Replaces the 3 duplicated modals in `AppSidebar.tsx`, `AppHeader.tsx`, and `Cash
 
 ## 8. Data-Aware Backfill Migration & Safe Rollout Strategy
 
-When deploying Phase 1 to production, run an idempotent backfill (`src/core/features/feature-backfill.ts`) so **zero existing users lose access to data they already created**:
+An idempotent, insert-only backfill (`src/core/features/feature-backfill.ts`) guarantees that **zero existing users lose access to data they already created**.
 
-1. Seed/sync all 19 canonical rows into `platform_features` from `FEATURE_CATALOG` (`WORKFORCE_HR` seeded as `HIDDEN`; all live modules seeded as `PUBLISHED`; `TICKETING` seeded as `PUBLISHED`, `allowPersonal: false`, `allowBusiness: true`, `defaultBusiness: false`).
-2. For every active `Workspace`:
+**It runs automatically at boot** (`src/core/features/feature-backfill-boot.ts`, called from `server.ts` right after the catalog bootstrap):
+- Exactly one pod runs it: a transaction-scoped Postgres advisory lock (`pg_try_advisory_xact_lock`) picks the winner; every other pod skips immediately and boots on.
+- A `platform_settings` marker (`workspace_feature_backfill`) records a fingerprint of the catalog's feature keys on completion. Every later boot is a single marker read — until a release adds a key, which changes the fingerprint and runs the backfill once more so every workspace gets a row for the new key.
+- Non-fatal: if it fails or is still running, a workspace without a row for a feature resolves to the platform default for its type, and the next boot retries (the marker is only written on completion).
+- It can also be run by hand: `npm run features:backfill` (skips when the marker matches) or `npm run features:backfill -- --force`.
+
+Steps:
+1. Seed/sync all 21 canonical rows into `platform_features` from `FEATURE_CATALOG` (`WORKFORCE_HR` seeded as `HIDDEN`; all live modules seeded as `PUBLISHED`; `TICKETING` seeded as `PUBLISHED`, `allowPersonal: false`, `allowBusiness: true`, `defaultBusiness: false`). Existing rows are never overwritten.
+2. For every `Workspace` — **active and deactivated alike**, so a workspace that is reactivated later comes back with the modules its data needs:
    - Inspect real data presence per feature (batched `GROUP BY workspace_id` queries — O(1) queries, not N+1!):
      - `OBLIGATIONS`: `cashbook_obligations` count > 0
      - `OBLIGATIONS.PEER_LINKS`: `peer_links` count > 0

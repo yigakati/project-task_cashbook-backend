@@ -1,26 +1,41 @@
 /**
  * Give every existing workspace its saved feature rows (docs §8).
  *
- *   npm run features:backfill
+ *   npm run features:backfill            # skips if already done for this catalog
+ *   npm run features:backfill -- --force # runs again regardless of the marker
  *
- * Idempotent and insert-only: safe to run repeatedly, and after a partial run.
- * Run once after deploying migration 0043, before any feature is enforced.
+ * The server runs the same backfill automatically at boot (one pod, under an
+ * advisory lock, once per catalog fingerprint); this CLI is for running it by
+ * hand — ahead of a deploy, or to re-check after a data repair. Idempotent and
+ * insert-only: safe to run repeatedly, and after a partial run.
  */
 import 'reflect-metadata';
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
-import { backfillWorkspaceFeatures } from '../core/features/feature-backfill';
+import { runBootFeatureBackfill } from '../core/features/feature-backfill-boot';
 
 async function main(): Promise<void> {
     const prisma = new PrismaClient();
     try {
+        const force = process.argv.includes('--force');
         const started = Date.now();
-        const result = await backfillWorkspaceFeatures(prisma, {
+        const outcome = await runBootFeatureBackfill(prisma, {
+            force,
             onBatch: (done) => console.log(`  … ${done} workspaces processed`),
         });
+        if (!outcome.ran) {
+            console.log(
+                outcome.reason === 'UP_TO_DATE'
+                    ? `Already backfilled for catalog ${outcome.fingerprint}; nothing to do (use --force to run anyway).`
+                    : 'Another process is running the backfill right now; nothing done.',
+            );
+            return;
+        }
+        const { result } = outcome;
         console.log(
             [
                 'Workspace feature backfill complete',
+                `  catalog fingerprint:    ${outcome.fingerprint}`,
                 `  platform rows inserted: ${result.platformRowsInserted}`,
                 `  workspaces scanned:     ${result.workspaces}`,
                 `  rows created:           ${result.rowsCreated}`,

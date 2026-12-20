@@ -8,7 +8,11 @@ import {
     PLATFORM_SETTINGS,
 } from '../platform/platform-settings.service';
 import { FeatureResolverService } from '../../core/features/feature-resolver.service';
-import type { FeatureKeyId } from '../../core/features/feature-catalog';
+import {
+    type FeatureKeyId,
+    type FeatureLifecycleId,
+    getFeatureDefinition,
+} from '../../core/features/feature-catalog';
 
 /**
  * Person-scoped counterparty surfaces (docs/feature-control-architecture.md
@@ -25,6 +29,32 @@ export interface UserPortals {
     activeOrPendingBorrowedRentals: number;
 }
 
+/** Which feature each portal answers to, for the superadmin preview map. */
+const PORTAL_FEATURES: Record<keyof UserPortals, FeatureKeyId> = {
+    hasTenancies: 'HOUSING',
+    hasWorkDocuments: 'WORKFORCE_HR',
+    pendingSharedEntries: 'CASHBOOKS.SHARED_ENTRIES',
+    pendingPeerLinks: 'OBLIGATIONS.PEER_LINKS',
+    pendingStockRequests: 'INVENTORY.STOCK_TRANSFERS',
+    activeOrPendingBorrowedRentals: 'INVENTORY.ITEM_RENTALS',
+};
+
+/**
+ * For a superadmin only: the portals whose feature (or an ancestor) is not
+ * published, with that lifecycle — so the client can badge them "Admin
+ * Preview" instead of showing them as live. Portals not listed are live.
+ */
+export type UserPortalsPreview = Partial<Record<keyof UserPortals, FeatureLifecycleId>>;
+
+/** How withdrawn a lifecycle is; the strongest across a feature's chain wins. */
+const WITHDRAWAL_RANK: Record<FeatureLifecycleId, number> = {
+    PUBLISHED: 0,
+    BETA: 1,
+    COMING_SOON: 2,
+    HIDDEN: 3,
+    ROLLED_BACK: 4,
+};
+
 @injectable()
 export class UsersService {
     constructor(
@@ -38,6 +68,8 @@ export class UsersService {
         if (!user) {
             throw new NotFoundError('User');
         }
+        // Read from the database row, never the JWT claim.
+        const superAdmin = Boolean(user.isSuperAdmin && user.isActive);
 
         // Platform-wide switches the client needs in order to show the right
         // actions. Carried on the profile it already loads, so gating a button
@@ -49,15 +81,37 @@ export class UsersService {
                 where: { userId, status: { in: ['SCHEDULED', 'BLOCKED', 'PROCESSING'] } },
                 select: { id: true, status: true, scheduledFor: true },
             }),
-            this.getPortals(userId, user.isSuperAdmin),
+            this.getPortals(userId, superAdmin),
         ]);
 
         return {
             ...this.toProfileResponse(user),
             platform: { manualContactsEnabled },
             portals,
+            // Counts above are returned to a superadmin even for unpublished
+            // portals; this says which of them are previews.
+            ...(superAdmin ? { portalsPreview: await this.getPortalsPreview() } : {}),
             pendingDeletion,
         };
+    }
+
+    async getPortalsPreview(): Promise<UserPortalsPreview> {
+        const platform = await this.featureResolver.getPlatformFeatures();
+        const preview: UserPortalsPreview = {};
+        for (const [portal, feature] of Object.entries(PORTAL_FEATURES) as Array<
+            [keyof UserPortals, FeatureKeyId]
+        >) {
+            // The portal is as withdrawn as the most withdrawn of the feature
+            // and its ancestors: a BETA child under a ROLLED_BACK parent is
+            // rolled back.
+            let strongest: FeatureLifecycleId = 'PUBLISHED';
+            for (let key: FeatureKeyId | null = feature; key; key = getFeatureDefinition(key).parentKey) {
+                const lifecycle = platform.get(key)?.lifecycle ?? getFeatureDefinition(key).initialLifecycle;
+                if (WITHDRAWAL_RANK[lifecycle] > WITHDRAWAL_RANK[strongest]) strongest = lifecycle;
+            }
+            if (strongest !== 'PUBLISHED') preview[portal] = strongest;
+        }
+        return preview;
     }
 
     /**

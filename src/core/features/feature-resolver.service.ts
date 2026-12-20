@@ -4,6 +4,7 @@ import type Redis from 'ioredis';
 import { config } from '../../config';
 import { peekRedisClient } from '../../config/redis';
 import { logger } from '../../utils/logger';
+import { NotFoundError } from '../errors/AppError';
 import { isInForce } from '../billing/entitlements';
 import { type FeatureKeyId, getFeatureDefinition } from './feature-catalog';
 import {
@@ -13,6 +14,7 @@ import {
     type ResolvedFeature,
     type ResolvedFeatureMap,
     type WorkspaceFeatureConfig,
+    SYSTEM_ACTOR,
     TtlCache,
     anyPlanGated,
     resolveFeatureSet,
@@ -257,6 +259,44 @@ export class FeatureResolverService {
         return out;
     }
 
+    /**
+     * Of `workspaceIds`, the ones where `key` is active for `actor` (a system
+     * actor by default — what background jobs use, never a superadmin
+     * preview). Batched: one workspace query per 500 ids, reading only the
+     * rows for `key` and its ancestors, plus the cached platform catalog.
+     */
+    async enabledWorkspaceIds(
+        key: FeatureKeyId,
+        workspaceIds: Iterable<string>,
+        db: DbClient = this.prisma,
+        actor: FeatureActor = SYSTEM_ACTOR,
+    ): Promise<Set<string>> {
+        const ids = [...new Set(workspaceIds)];
+        const out = new Set<string>();
+        if (ids.length === 0) return out;
+
+        const chain: string[] = [];
+        for (let k: FeatureKeyId | null = key; k; k = getFeatureDefinition(k).parentKey) chain.push(k);
+
+        for (let i = 0; i < ids.length; i += 500) {
+            const rows = await db.workspace.findMany({
+                where: { id: { in: ids.slice(i, i + 500) } },
+                select: {
+                    id: true,
+                    type: true,
+                    ownerId: true,
+                    features: {
+                        where: { featureKey: { in: chain } },
+                        select: WORKSPACE_FEATURE_RESOLVE_SELECT,
+                    },
+                },
+            });
+            const resolved = await this.resolveForWorkspaces(rows, actor, db);
+            for (const [id, map] of resolved) if (map[key].enabled) out.add(id);
+        }
+        return out;
+    }
+
     /** Every catalog feature for one workspace, as seen by `actor`. */
     async resolveWorkspaceFeatures(
         workspaceId: string,
@@ -278,7 +318,7 @@ export class FeatureResolverService {
                     features: { select: WORKSPACE_FEATURE_RESOLVE_SELECT },
                 },
             });
-            if (!workspace) throw new Error(`Workspace ${workspaceId} not found`);
+            if (!workspace) throw new NotFoundError('Workspace');
             const resolved = await this.resolveForWorkspaces([workspace], actor, db);
             return resolved.get(workspace.id)!;
         })();
@@ -302,25 +342,41 @@ export class FeatureResolverService {
     }
 
     /**
-     * Whether a feature is globally switched off for regular users — HIDDEN or
-     * ROLLED_BACK on itself or any ancestor. Person-scoped portals (doc §2.4)
-     * use this: they are not tied to a workspace's own toggle, but a global
-     * kill-switch still hides them. Superadmins are never blocked here.
+     * The global kill-switch on a feature for regular users: the first of the
+     * feature and its ancestors that is HIDDEN or ROLLED_BACK, or null when
+     * none is. Person-scoped portals (doc §2.4) use this: they are not tied
+     * to a workspace's own toggle, but a global withdrawal still closes them.
+     * Superadmins are never blocked here.
      */
+    async globalWithdrawal(
+        key: FeatureKeyId,
+        actor: FeatureActor,
+        db: DbClient = this.prisma,
+    ): Promise<{
+        key: FeatureKeyId;
+        lifecycle: 'HIDDEN' | 'ROLLED_BACK';
+        statusMessage: string | null;
+    } | null> {
+        if (actor.isSuperAdmin) return null;
+        const platform = await this.getPlatformFeatures(db);
+        let current: FeatureKeyId | null = key;
+        while (current) {
+            const row = platform.get(current);
+            const lifecycle = row?.lifecycle ?? getFeatureDefinition(current).initialLifecycle;
+            if (lifecycle === 'HIDDEN' || lifecycle === 'ROLLED_BACK') {
+                return { key: current, lifecycle, statusMessage: row?.statusMessage ?? null };
+            }
+            current = getFeatureDefinition(current).parentKey;
+        }
+        return null;
+    }
+
+    /** Whether `globalWithdrawal` finds a kill-switch on this feature. */
     async isGloballyWithdrawn(
         key: FeatureKeyId,
         actor: FeatureActor,
         db: DbClient = this.prisma,
     ): Promise<boolean> {
-        if (actor.isSuperAdmin) return false;
-        const platform = await this.getPlatformFeatures(db);
-        let current: FeatureKeyId | null = key;
-        while (current) {
-            const lifecycle =
-                platform.get(current)?.lifecycle ?? getFeatureDefinition(current).initialLifecycle;
-            if (lifecycle === 'HIDDEN' || lifecycle === 'ROLLED_BACK') return true;
-            current = getFeatureDefinition(current).parentKey;
-        }
-        return false;
+        return (await this.globalWithdrawal(key, actor, db)) !== null;
     }
 }

@@ -17,6 +17,7 @@ import { verifyEmailTransport } from './config/email';
 import { PlatformService } from './modules/platform/platform.service';
 import { ReviewAccountService } from './modules/platform/review-account.service';
 import { FeatureBootstrapService } from './core/features/feature-bootstrap.service';
+import { runBootFeatureBackfill } from './core/features/feature-backfill-boot';
 import { FeatureResolverService } from './core/features/feature-resolver.service';
 
 const PORT = config.PORT;
@@ -71,6 +72,27 @@ async function bootstrap() {
             await container.resolve(FeatureBootstrapService).run();
         } catch (error) {
             logger.warn('⚠️  Feature catalog bootstrap failed', { error });
+        }
+
+        // Give every workspace its saved feature rows (docs §8). One pod does
+        // it, under an advisory lock, once per catalog fingerprint; every
+        // other boot is a single marker read. Non-fatal: until it completes,
+        // a workspace without rows resolves to the platform defaults.
+        try {
+            const outcome = await runBootFeatureBackfill(prisma);
+            if (outcome.ran) {
+                logger.info('✅ Workspace feature backfill complete', {
+                    fingerprint: outcome.fingerprint,
+                    ...outcome.result,
+                });
+            } else {
+                logger.info('Workspace feature backfill skipped', {
+                    fingerprint: outcome.fingerprint,
+                    reason: outcome.reason,
+                });
+            }
+        } catch (error) {
+            logger.warn('⚠️  Workspace feature backfill failed; will retry on next boot', { error });
         }
 
         // Make sure the app-store review sign-ins (Play Store & Apple App Store)
