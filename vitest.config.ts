@@ -43,6 +43,8 @@ export default defineConfig({
                         'src/modules/ticketing/pricing.test.ts',
                         'src/modules/housing/housing-access.test.ts',
                         'src/modules/workspace-branding/workspace-branding.unit.test.ts',
+                        'src/core/features/feature-catalog.test.ts',
+                        'src/core/features/feature-resolver.unit.test.ts',
                     ],
                     coverage: {
                         provider: 'v8',
@@ -71,6 +73,8 @@ export default defineConfig({
                         'src/modules/ticketing/pricing.test.ts',
                         'src/modules/housing/housing-access.test.ts',
                         'src/modules/workspace-branding/workspace-branding.unit.test.ts',
+                        'src/core/features/feature-catalog.test.ts',
+                        'src/core/features/feature-resolver.unit.test.ts',
                     ],
                     globalSetup: ['src/test/global-setup.ts'],
                     setupFiles: ['src/test/setup.ts'],

@@ -16,6 +16,8 @@ import { startTargetsScheduler } from './jobs/targetsScheduler';
 import { verifyEmailTransport } from './config/email';
 import { PlatformService } from './modules/platform/platform.service';
 import { ReviewAccountService } from './modules/platform/review-account.service';
+import { FeatureBootstrapService } from './core/features/feature-bootstrap.service';
+import { FeatureResolverService } from './core/features/feature-resolver.service';
 
 const PORT = config.PORT;
 
@@ -31,6 +33,10 @@ async function bootstrap() {
             const redis = getRedisClient();
             await redis.ping();
             logger.info('✅ Redis connected');
+            // Hear other pods' platform-feature cache invalidations; without
+            // Redis the resolver's 30-second TTL still converges.
+            const { container } = await import('tsyringe');
+            container.resolve(FeatureResolverService).startInvalidationListener(redis);
         } catch (redisError) {
             logger.warn('⚠️  Redis connection failed, some features may be degraded', { error: redisError });
         }
@@ -54,6 +60,17 @@ async function bootstrap() {
             });
         } catch (error) {
             logger.warn('⚠️  Superadmin reconciliation failed', { error });
+        }
+
+        // Insert any catalog feature missing from platform_features (a key
+        // shipped in this deploy). Insert-only: never resets an admin's
+        // lifecycle or defaults. Before the review accounts, which seed
+        // feature rows. Non-fatal: seeding skips keys without a platform row.
+        try {
+            const { container } = await import('tsyringe');
+            await container.resolve(FeatureBootstrapService).run();
+        } catch (error) {
+            logger.warn('⚠️  Feature catalog bootstrap failed', { error });
         }
 
         // Make sure the app-store review sign-ins (Play Store & Apple App Store)
@@ -117,6 +134,13 @@ async function bootstrap() {
                     logger.info('Database disconnected');
                 } catch (err) {
                     logger.error('Error disconnecting database', { error: err });
+                }
+
+                try {
+                    const { container } = await import('tsyringe');
+                    await container.resolve(FeatureResolverService).stopInvalidationListener();
+                } catch (err) {
+                    logger.error('Error stopping feature cache listener', { error: err });
                 }
 
                 try {

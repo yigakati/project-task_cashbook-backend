@@ -1,0 +1,513 @@
+import { describe, expect, it } from 'vitest';
+import { FEATURE_CATALOG, type FeatureKeyId, type WorkspaceTypeId } from './feature-catalog';
+import {
+    type FeatureActor,
+    type FeatureResolutionInput,
+    type PlatformFeatureConfig,
+    type WorkspaceFeatureConfig,
+    SYSTEM_ACTOR,
+    TtlCache,
+    anyPlanGated,
+    catalogPlatformConfig,
+    planMeetsMinimum,
+    resolveFeatureSet,
+} from './feature-resolution';
+
+const REGULAR: FeatureActor = { userId: 'member', isSuperAdmin: false };
+const SUPER: FeatureActor = { userId: 'admin', isSuperAdmin: true };
+
+function platform(overrides: Partial<Record<FeatureKeyId, Partial<PlatformFeatureConfig>>> = {}) {
+    return new Map<string, PlatformFeatureConfig>(
+        FEATURE_CATALOG.map((d) => [
+            d.key,
+            { ...catalogPlatformConfig(d.key), ...overrides[d.key] },
+        ]),
+    );
+}
+
+function ws(rows: Partial<Record<FeatureKeyId, Partial<WorkspaceFeatureConfig>>>) {
+    return new Map<string, WorkspaceFeatureConfig>(
+        Object.entries(rows).map(([key, row]) => [
+            key,
+            {
+                featureKey: key,
+                enabled: true,
+                source: 'USER_TOGGLE',
+                adminOverride: 'NONE',
+                ...row,
+            },
+        ]),
+    );
+}
+
+function resolve(
+    opts: {
+        type?: WorkspaceTypeId;
+        actor?: FeatureActor;
+        platform?: Partial<Record<FeatureKeyId, Partial<PlatformFeatureConfig>>>;
+        rows?: Partial<Record<FeatureKeyId, Partial<WorkspaceFeatureConfig>>>;
+        ownerPlan?: FeatureResolutionInput['ownerPlan'];
+        planLimitsEnforced?: boolean;
+    } = {},
+) {
+    return resolveFeatureSet({
+        workspaceType: opts.type ?? 'BUSINESS',
+        platformFeatures: platform(opts.platform),
+        workspaceFeatures: ws(opts.rows ?? {}),
+        ownerPlan: opts.ownerPlan ?? 'FREE',
+        planLimitsEnforced: opts.planLimitsEnforced ?? false,
+        actor: opts.actor ?? REGULAR,
+    });
+}
+
+describe('resolveFeatureSet — output', () => {
+    it('resolves every catalog key, carrying its tree and requirements', () => {
+        const out = resolve();
+        expect(Object.keys(out)).toEqual(FEATURE_CATALOG.map((d) => d.key));
+        expect(out['INVOICING.CATALOG']).toMatchObject({
+            key: 'INVOICING.CATALOG',
+            parentKey: 'INVOICING',
+            requires: ['INVOICING'],
+            lifecycle: 'PUBLISHED',
+        });
+    });
+
+    it('falls back to the platform default for a workspace with no saved row', () => {
+        const out = resolve({ type: 'BUSINESS' });
+        expect(out.INVOICING).toMatchObject({
+            enabled: true,
+            workspaceEnabled: true,
+            source: 'DEFAULT',
+        });
+        expect(out.INVENTORY).toMatchObject({
+            enabled: false,
+            reason: 'WORKSPACE_DISABLED',
+            source: 'DEFAULT',
+        });
+    });
+});
+
+describe('layer 1 — workspace-type eligibility', () => {
+    it('blocks business-only modules on a personal workspace, even for superadmins', () => {
+        for (const actor of [REGULAR, SUPER]) {
+            const out = resolve({
+                type: 'PERSONAL',
+                actor,
+                rows: { TICKETING: { enabled: true, adminOverride: 'FORCE_ENABLE' } },
+            });
+            expect(out.TICKETING).toMatchObject({
+                enabled: false,
+                canToggle: false,
+                visibleInSettings: false,
+                isAdminPreview: false,
+                reason: 'WORKSPACE_TYPE_UNSUPPORTED',
+            });
+        }
+    });
+
+    it('follows the platform row, so an admin can widen eligibility', () => {
+        const out = resolve({
+            type: 'PERSONAL',
+            platform: { TICKETING: { allowPersonal: true } },
+            rows: { TICKETING: {} },
+        });
+        expect(out.TICKETING.enabled).toBe(true);
+    });
+});
+
+describe('layer 2 — core locked', () => {
+    it('keeps CASHBOOKS on and untoggleable whatever the saved row says', () => {
+        const out = resolve({ rows: { CASHBOOKS: { enabled: false } } });
+        expect(out.CASHBOOKS).toMatchObject({
+            enabled: true,
+            workspaceEnabled: true,
+            canToggle: false,
+            visibleInSettings: true,
+            isAdminPreview: false,
+        });
+        expect(out.CASHBOOKS.reason).toBeUndefined();
+    });
+});
+
+describe('layer 3 — parent cascade', () => {
+    it('forces a sub-feature off while its parent is off, but keeps it visible', () => {
+        const out = resolve({
+            rows: { INVENTORY: { enabled: false }, 'INVENTORY.STOCK_TRANSFERS': { enabled: true } },
+        });
+        expect(out['INVENTORY.STOCK_TRANSFERS']).toMatchObject({
+            enabled: false,
+            workspaceEnabled: true,
+            visibleInSettings: true,
+            reason: 'PARENT_DISABLED',
+        });
+    });
+
+    it('turns the sub-feature on with its parent', () => {
+        const out = resolve({ rows: { INVENTORY: {}, 'INVENTORY.STOCK_TRANSFERS': {} } });
+        expect(out['INVENTORY.STOCK_TRANSFERS'].enabled).toBe(true);
+    });
+
+    it('cascades a parent kill-switch to its children', () => {
+        const out = resolve({
+            platform: { INVENTORY: { lifecycle: 'ROLLED_BACK' } },
+            rows: { INVENTORY: {}, 'INVENTORY.STOCK_TRANSFERS': {} },
+        });
+        expect(out.INVENTORY.reason).toBe('PLATFORM_ROLLED_BACK');
+        expect(out['INVENTORY.STOCK_TRANSFERS']).toMatchObject({
+            enabled: false,
+            reason: 'PARENT_DISABLED',
+        });
+    });
+});
+
+describe('layer 4 — FORCE_DISABLE', () => {
+    it('blocks regular users and hides the feature', () => {
+        const out = resolve({
+            rows: { INVOICING: { enabled: true, adminOverride: 'FORCE_DISABLE' } },
+        });
+        expect(out.INVOICING).toMatchObject({
+            enabled: false,
+            canToggle: false,
+            visibleInSettings: false,
+            reason: 'ADMIN_FORCE_DISABLED',
+            adminOverride: 'FORCE_DISABLE',
+        });
+    });
+
+    it('binds superadmins too, who can still see why', () => {
+        const out = resolve({
+            actor: SUPER,
+            rows: { INVOICING: { enabled: true, adminOverride: 'FORCE_DISABLE' } },
+        });
+        expect(out.INVOICING).toMatchObject({
+            enabled: false,
+            canToggle: false,
+            visibleInSettings: true,
+            reason: 'ADMIN_FORCE_DISABLED',
+        });
+    });
+
+    it('beats a published lifecycle and the workspace toggle', () => {
+        const out = resolve({ rows: { TICKETING: { adminOverride: 'FORCE_DISABLE' } } });
+        expect(out.TICKETING.enabled).toBe(false);
+        expect(out['TICKETING.MEMBERSHIPS']).toMatchObject({
+            enabled: false,
+            reason: 'PARENT_DISABLED',
+        });
+    });
+});
+
+describe('layer 5A — PUBLISHED', () => {
+    it('follows the workspace toggle', () => {
+        const out = resolve({
+            rows: { HOUSING: { enabled: true }, PROJECTS_TASKS: { enabled: false } },
+        });
+        expect(out.HOUSING).toMatchObject({
+            enabled: true,
+            canToggle: true,
+            visibleInSettings: true,
+            isAdminPreview: false,
+        });
+        expect(out.HOUSING.reason).toBeUndefined();
+        expect(out.PROJECTS_TASKS).toMatchObject({
+            enabled: false,
+            canToggle: true,
+            reason: 'WORKSPACE_DISABLED',
+        });
+    });
+
+    it('turns on with FORCE_ENABLE and locks the toggle', () => {
+        const out = resolve({
+            rows: { HOUSING: { enabled: false, adminOverride: 'FORCE_ENABLE' } },
+        });
+        expect(out.HOUSING).toMatchObject({
+            enabled: true,
+            canToggle: false,
+            workspaceEnabled: false,
+        });
+    });
+
+    it('requires a grant for ADMIN_GRANT_ONLY features', () => {
+        const p = { HOUSING: { activationMode: 'ADMIN_GRANT_ONLY' as const } };
+        expect(resolve({ platform: p, rows: { HOUSING: {} } }).HOUSING).toMatchObject({
+            enabled: false,
+            visibleInSettings: false,
+            reason: 'ADMIN_GRANT_REQUIRED',
+        });
+        expect(
+            resolve({ platform: p, rows: { HOUSING: { adminOverride: 'FORCE_ENABLE' } } }).HOUSING
+                .enabled,
+        ).toBe(true);
+        expect(resolve({ platform: p, actor: SUPER, rows: { HOUSING: {} } }).HOUSING).toMatchObject(
+            {
+                enabled: true,
+                canToggle: true,
+                adminPreviewAvailable: true,
+                isAdminPreview: true,
+            },
+        );
+    });
+
+    describe('plan layer', () => {
+        const gated = { INVENTORY: { minPlan: 'GROWTH' as const } };
+
+        it('is ignored while plan limits are not enforced', () => {
+            const out = resolve({ platform: gated, rows: { INVENTORY: {} }, ownerPlan: 'FREE' });
+            expect(out.INVENTORY.enabled).toBe(true);
+        });
+
+        it('blocks an owner below the minimum plan, visibly', () => {
+            const out = resolve({
+                platform: gated,
+                rows: { INVENTORY: {} },
+                ownerPlan: 'STARTER',
+                planLimitsEnforced: true,
+            });
+            expect(out.INVENTORY).toMatchObject({
+                enabled: false,
+                canToggle: false,
+                visibleInSettings: true,
+                reason: 'PLAN_REQUIRED',
+            });
+        });
+
+        it('allows the minimum plan and above', () => {
+            for (const ownerPlan of ['GROWTH', 'ENTERPRISE'] as const) {
+                const out = resolve({
+                    platform: gated,
+                    rows: { INVENTORY: {} },
+                    ownerPlan,
+                    planLimitsEnforced: true,
+                });
+                expect(out.INVENTORY.enabled).toBe(true);
+            }
+        });
+
+        it('is bypassed by FORCE_ENABLE', () => {
+            const out = resolve({
+                platform: gated,
+                rows: { INVENTORY: { adminOverride: 'FORCE_ENABLE' } },
+                ownerPlan: 'FREE',
+                planLimitsEnforced: true,
+            });
+            expect(out.INVENTORY.enabled).toBe(true);
+        });
+    });
+});
+
+describe('layer 5B — ROLLED_BACK kill-switch', () => {
+    const rolledBack = {
+        TICKETING: { lifecycle: 'ROLLED_BACK' as const, statusMessage: 'Incident 42' },
+    };
+
+    it('blocks every regular user, FORCE_ENABLE pilots included', () => {
+        for (const adminOverride of ['NONE', 'FORCE_ENABLE'] as const) {
+            const out = resolve({
+                platform: rolledBack,
+                rows: { TICKETING: { enabled: true, adminOverride } },
+            });
+            expect(out.TICKETING).toMatchObject({
+                enabled: false,
+                canToggle: false,
+                visibleInSettings: false,
+                reason: 'PLATFORM_ROLLED_BACK',
+                statusMessage: 'Incident 42',
+            });
+        }
+    });
+
+    it('blocks background schedulers (SYSTEM actor)', () => {
+        const out = resolve({
+            platform: rolledBack,
+            actor: SYSTEM_ACTOR,
+            rows: { TICKETING: { adminOverride: 'FORCE_ENABLE' } },
+        });
+        expect(out.TICKETING.enabled).toBe(false);
+    });
+
+    it('is never auto-enabled for a superadmin who has not opted in', () => {
+        const out = resolve({
+            platform: rolledBack,
+            actor: SUPER,
+            rows: { TICKETING: { enabled: false } },
+        });
+        expect(out.TICKETING).toMatchObject({
+            enabled: false,
+            isAdminPreview: false,
+            adminPreviewAvailable: true,
+            canToggle: true,
+            visibleInSettings: true,
+        });
+    });
+
+    it('is testable by a superadmin who opted in, as an admin preview', () => {
+        const out = resolve({
+            platform: rolledBack,
+            actor: SUPER,
+            rows: { TICKETING: { enabled: true } },
+        });
+        expect(out.TICKETING).toMatchObject({
+            enabled: true,
+            isAdminPreview: true,
+            adminPreviewAvailable: true,
+        });
+    });
+
+    it("still gives the same workspace's regular member nothing", () => {
+        const rows = { TICKETING: { enabled: true, source: 'ADMIN_PREVIEW_TOGGLE' as const } };
+        expect(resolve({ platform: rolledBack, actor: SUPER, rows }).TICKETING.enabled).toBe(true);
+        expect(resolve({ platform: rolledBack, actor: REGULAR, rows }).TICKETING.enabled).toBe(
+            false,
+        );
+    });
+});
+
+describe('layer 5C — BETA', () => {
+    const beta = { HOUSING: { lifecycle: 'BETA' as const } };
+
+    it('hides the feature from regular users outside the pilot', () => {
+        expect(resolve({ platform: beta, rows: { HOUSING: {} } }).HOUSING).toMatchObject({
+            enabled: false,
+            visibleInSettings: false,
+            reason: 'PLATFORM_BETA_RESTRICTED',
+        });
+    });
+
+    it('runs live for FORCE_ENABLE pilots, following their toggle', () => {
+        const on = resolve({
+            platform: beta,
+            rows: { HOUSING: { adminOverride: 'FORCE_ENABLE' } },
+        }).HOUSING;
+        expect(on).toMatchObject({
+            enabled: true,
+            canToggle: true,
+            visibleInSettings: true,
+            isAdminPreview: false,
+        });
+        const off = resolve({
+            platform: beta,
+            rows: { HOUSING: { enabled: false, adminOverride: 'FORCE_ENABLE' } },
+        }).HOUSING;
+        expect(off).toMatchObject({ enabled: false, reason: 'WORKSPACE_DISABLED' });
+    });
+
+    it('is an opt-in preview for superadmins, but not a preview inside a pilot', () => {
+        expect(
+            resolve({ platform: beta, actor: SUPER, rows: { HOUSING: { enabled: false } } })
+                .HOUSING,
+        ).toMatchObject({
+            enabled: false,
+            adminPreviewAvailable: true,
+        });
+        expect(
+            resolve({ platform: beta, actor: SUPER, rows: { HOUSING: {} } }).HOUSING.isAdminPreview,
+        ).toBe(true);
+    });
+
+    it('runs live for a superadmin inside a pilot: no preview on offer or in use', () => {
+        const pilot = (enabled: boolean) =>
+            resolve({
+                platform: beta,
+                actor: SUPER,
+                rows: { HOUSING: { enabled, adminOverride: 'FORCE_ENABLE' } },
+            }).HOUSING;
+        expect(pilot(true)).toMatchObject({
+            enabled: true,
+            canToggle: true,
+            isAdminPreview: false,
+            adminPreviewAvailable: false,
+        });
+        expect(pilot(false)).toMatchObject({
+            enabled: false,
+            reason: 'WORKSPACE_DISABLED',
+            isAdminPreview: false,
+            adminPreviewAvailable: false,
+        });
+    });
+});
+
+describe('layer 5D — COMING_SOON', () => {
+    const soon = { DEVELOPER_API: { lifecycle: 'COMING_SOON' as const, statusMessage: 'Q3' } };
+
+    it('shows a non-interactive teaser to regular users', () => {
+        expect(
+            resolve({ platform: soon, rows: { DEVELOPER_API: {} } }).DEVELOPER_API,
+        ).toMatchObject({
+            enabled: false,
+            canToggle: false,
+            visibleInSettings: true,
+            reason: 'PLATFORM_COMING_SOON',
+            statusMessage: 'Q3',
+        });
+    });
+
+    it('is an opt-in preview for superadmins', () => {
+        expect(
+            resolve({ platform: soon, actor: SUPER, rows: { DEVELOPER_API: { enabled: false } } })
+                .DEVELOPER_API.enabled,
+        ).toBe(false);
+        expect(
+            resolve({ platform: soon, actor: SUPER, rows: { DEVELOPER_API: {} } }).DEVELOPER_API,
+        ).toMatchObject({
+            enabled: true,
+            isAdminPreview: true,
+        });
+    });
+});
+
+describe('layer 5E — HIDDEN', () => {
+    it('is invisible to regular users even when saved on', () => {
+        expect(resolve({ rows: { WORKFORCE_HR: {} } }).WORKFORCE_HR).toMatchObject({
+            enabled: false,
+            visibleInSettings: false,
+            reason: 'PLATFORM_HIDDEN',
+            lifecycle: 'HIDDEN',
+        });
+    });
+
+    it('needs an explicit superadmin opt-in, which only that superadmin sees', () => {
+        expect(resolve({ actor: SUPER }).WORKFORCE_HR).toMatchObject({
+            enabled: false,
+            isAdminPreview: false,
+            adminPreviewAvailable: true,
+            visibleInSettings: true,
+        });
+        const rows = { WORKFORCE_HR: { enabled: true, source: 'ADMIN_PREVIEW_TOGGLE' as const } };
+        expect(resolve({ actor: SUPER, rows }).WORKFORCE_HR).toMatchObject({
+            enabled: true,
+            isAdminPreview: true,
+        });
+        expect(resolve({ actor: REGULAR, rows }).WORKFORCE_HR.enabled).toBe(false);
+    });
+});
+
+describe('helpers', () => {
+    it('orders plans', () => {
+        expect(planMeetsMinimum('FREE', 'FREE')).toBe(true);
+        expect(planMeetsMinimum('STARTER', 'GROWTH')).toBe(false);
+        expect(planMeetsMinimum('ENTERPRISE', 'GROWTH')).toBe(true);
+    });
+
+    it('knows whether any feature is plan-gated', () => {
+        expect(anyPlanGated(platform().values())).toBe(false);
+        expect(anyPlanGated(platform({ HOUSING: { minPlan: 'STARTER' } }).values())).toBe(true);
+    });
+
+    it('caches for the TTL, and an invalidation beats a load that started before it', () => {
+        let now = 1_000;
+        const cache = new TtlCache<string>(30_000, () => now);
+        expect(cache.get()).toBeUndefined();
+        cache.set('a');
+        now += 29_999;
+        expect(cache.get()).toBe('a');
+        now += 1;
+        expect(cache.get()).toBeUndefined();
+
+        const generation = cache.currentGeneration();
+        cache.invalidate();
+        cache.set('stale', generation);
+        expect(cache.get()).toBeUndefined();
+        cache.set('fresh', cache.currentGeneration());
+        expect(cache.get()).toBe('fresh');
+    });
+});

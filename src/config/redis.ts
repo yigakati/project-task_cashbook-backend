@@ -41,6 +41,15 @@ export function createRedisClient(): Redis {
     return client;
 }
 
+/**
+ * The shared client if one has already been created, without creating it.
+ * For best-effort side channels (cache invalidation broadcasts) that must not
+ * open a connection just to find out Redis is not there.
+ */
+export function peekRedisClient(): Redis | null {
+    return redisClient;
+}
+
 export function getRedisClient(): Redis {
     if (!redisClient) {
         redisClient = createRedisClient();
