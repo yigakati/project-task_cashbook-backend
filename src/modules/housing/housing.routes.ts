@@ -1,6 +1,7 @@
 import { Router, RequestHandler } from 'express';
 import { container } from 'tsyringe';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature, requireGlobalFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
 import { AuthenticatedRequest } from '../../core/types';
@@ -34,6 +35,7 @@ ws.use(
     authenticate as RequestHandler,
     ids('workspaceId'),
     requireWorkspaceMember(WorkspacePermission.VIEW_HOUSING) as RequestHandler,
+    requireFeature('HOUSING') as RequestHandler,
 );
 ws.get(
     '/summary',
@@ -245,6 +247,9 @@ ws.post(
 export const housingTenantRouter = Router();
 const tenant = housingTenantRouter;
 tenant.use(authenticate as RequestHandler);
+// The tenant portal is person-scoped (docs §2.4): it answers to the platform
+// HOUSING lifecycle only, never to the tenant's own workspace toggle.
+tenant.use(requireGlobalFeature('HOUSING') as RequestHandler);
 tenant.get(
     '/tenancies',
     validate(dto.pageSchema, 'query'),

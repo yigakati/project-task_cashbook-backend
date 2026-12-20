@@ -26,12 +26,13 @@
  * MANAGE_TICKETING to set it, so HR — who may manage members — cannot hand
  * somebody the ability to post money.
  */
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { StaffTag, WorkspaceRole } from '../types';
-import { isWorkspaceFeatureRowOn } from './workspace-features';
+import { checkWorkspaceFeature } from '../features/feature-access';
+import type { FeatureActor } from '../features/feature-resolution';
 import { WorkspacePermission, hasWorkspacePermission } from '../types/workspace-permissions';
 
-type PrismaLike = Pick<PrismaClient, 'workspaceFeature'>;
+type DbClient = PrismaClient | Prisma.TransactionClient;
 
 /**
  * What the TICKETING staff tag grants on its own.
@@ -96,14 +97,16 @@ export function canAtTicketDesk(
     return ticketDeskCapabilities(role, staffTag).has(permission);
 }
 
-/** Whether ticketing is switched on for this organisation. */
+/**
+ * Whether ticketing is active in this workspace, resolved like every other
+ * feature (self-serve toggle, platform lifecycle, admin overrides). `who` is
+ * the caller — a user id (superadmin previews honoured) or an actor — and
+ * defaults to a system actor, which never sees previews.
+ */
 export async function isTicketingEnabled(
-    prisma: PrismaLike,
+    db: DbClient,
     workspaceId: string,
+    who: string | FeatureActor | null = null,
 ): Promise<boolean> {
-    const row = await prisma.workspaceFeature.findUnique({
-        where: { workspaceId_featureKey: { workspaceId, featureKey: 'TICKETING' } },
-        select: { enabled: true, adminOverride: true },
-    });
-    return isWorkspaceFeatureRowOn(row);
+    return (await checkWorkspaceFeature(workspaceId, 'TICKETING', who, { db })).enabled;
 }

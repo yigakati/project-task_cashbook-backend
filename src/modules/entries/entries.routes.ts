@@ -5,6 +5,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { EntriesController } from './entries.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { validate } from '../../middlewares/validate';
 import { requireCashbookMember } from '../../middlewares/authorize';
 import { idempotency } from '../../middlewares/idempotency';
@@ -60,6 +61,7 @@ router.get(
     '/:entryId/sharing/cashbook/:cashbookId',
     validate(uuidParams('entryId', 'cashbookId'), 'params'),
     requireCashbookMember(CashbookPermission.VIEW_ENTRIES) as any,
+    requireFeature('CASHBOOKS.SHARED_ENTRIES') as any,
     entriesController.sharing.bind(entriesController) as any,
 );
 
@@ -146,6 +148,7 @@ router.get(
     '/:entryId/receipt/pdf/cashbook/:cashbookId',
     validate(uuidParams('entryId', 'cashbookId'), 'params'),
     requireCashbookMember(CashbookPermission.VIEW_ENTRIES) as any,
+    requireFeature('CASHBOOKS.RECEIPTS') as any,
     validate(z.object({ expectedVersion: z.coerce.number().int().positive().optional() }), 'query'),
     entriesController.receiptPdf.bind(entriesController) as any,
 );
@@ -153,6 +156,7 @@ router.get(
     '/:entryId/receipt/cashbook/:cashbookId',
     validate(uuidParams('entryId', 'cashbookId'), 'params'),
     requireCashbookMember(CashbookPermission.VIEW_ENTRIES) as any,
+    requireFeature('CASHBOOKS.RECEIPTS') as any,
     entriesController.receiptModel.bind(entriesController) as any,
 );
 
@@ -160,6 +164,7 @@ router.post(
     '/:entryId/receipt/send/cashbook/:cashbookId',
     validate(uuidParams('entryId', 'cashbookId'), 'params'),
     requireCashbookMember(CashbookPermission.VIEW_ENTRIES) as any,
+    requireFeature('CASHBOOKS.RECEIPTS') as any,
     validate(sendReceiptSchema),
     (req, res, next) =>
         idempotency(

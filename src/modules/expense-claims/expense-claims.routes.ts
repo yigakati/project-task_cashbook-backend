@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { ExpenseClaimsController } from './expense-claims.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
@@ -17,6 +18,7 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(ExpenseClaimsController);
 
 router.use(authenticate as any);
+router.use(requireFeature('PROJECTS_TASKS.EXPENSE_CLAIMS') as any);
 
 /*
  * USE_TASKS at the door: anyone doing the work may file a claim and read their

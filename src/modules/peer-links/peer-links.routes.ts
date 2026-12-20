@@ -2,6 +2,7 @@ import { Router, NextFunction, Request, Response } from 'express';
 import { container } from 'tsyringe';
 import { PeerLinksController } from './peer-links.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature, requireGlobalFeature } from '../../middlewares/requireFeature';
 import { requireCashbookMember, requireWorkspaceMember } from '../../middlewares/authorize';
 import { getPrismaClient } from '../../config/database';
 import { NotFoundError } from '../../core/errors/AppError';
@@ -36,6 +37,7 @@ export const peerLinksRouter = Router();
 const controller = container.resolve(PeerLinksController);
 
 peerLinksCashbookRouter.use(authenticate as any);
+peerLinksCashbookRouter.use(requireFeature('OBLIGATIONS.PEER_LINKS') as any);
 
 peerLinksCashbookRouter.post('/',
     requireCashbookMember(CashbookPermission.MANAGE_OBLIGATIONS) as any,
@@ -47,6 +49,9 @@ peerLinksCashbookRouter.post('/',
 // ─── Person-scoped peer link surface ───────────────────
 
 peerLinksRouter.use(authenticate as any);
+// Person-scoped inbox: only the platform kill-switch applies here. Accepting
+// INTO a book additionally needs Peer Links on in that book's workspace.
+peerLinksRouter.use(requireGlobalFeature('OBLIGATIONS.PEER_LINKS') as any);
 
 peerLinksRouter.get('/',
     validateMultiple({ query: peerLinkQuerySchema }),
@@ -84,6 +89,7 @@ peerLinksRouter.post('/:peerLinkId/accept',
     validateMultiple({ body: respondPeerLinkSchema }),
     cashbookIdFromBody,
     requireCashbookMember(CashbookPermission.MANAGE_OBLIGATIONS) as any,
+    requireFeature('OBLIGATIONS.PEER_LINKS') as any,
     idempotency('POST /peer-links/:peerLinkId/accept') as any,
     controller.acceptPeerLink.bind(controller) as any,
 );
@@ -130,6 +136,7 @@ peerLinksRouter.post('/settlements/:settlementId/decision',
 
 export const workspaceObligationsRouter = Router({ mergeParams: true });
 workspaceObligationsRouter.use(authenticate as any);
+workspaceObligationsRouter.use(requireFeature('OBLIGATIONS') as any);
 workspaceObligationsRouter.get('/',
     requireWorkspaceMember() as any,
     validateMultiple({ query: workspaceObligationsQuerySchema }),

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { InvoicingController } from './invoicing.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { validate } from '../../middlewares/validate';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
@@ -20,6 +21,7 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(InvoicingController);
 
 router.use(authenticate as any);
+router.use(requireFeature('INVOICING') as any);
 
 // ─── Reporting (BEFORE /:invoiceId to avoid route conflict) ─
 

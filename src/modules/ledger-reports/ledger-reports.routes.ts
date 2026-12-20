@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { LedgerReportsController } from './ledger-reports.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireAnyFeature, requireFeature } from '../../middlewares/requireFeature';
 import { validate } from '../../middlewares/validate';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
@@ -18,6 +19,17 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(LedgerReportsController);
 
 router.use(authenticate as any);
+/*
+ * Financial statements belong to Accounting. The aging report is the one
+ * exception: receivables and payables are Obligations data too, so it opens
+ * for either module (docs §2.3) and is guarded on its own route below.
+ */
+const accounting = requireFeature('ACCOUNTING') as any;
+// Express matches `/aging/` to the `/aging` route (non-strict routing), so
+// the exemption ignores trailing slashes the same way.
+router.use((req, res, next) =>
+    req.path.replace(/\/+$/, '') === '/aging' ? next() : accounting(req, res, next),
+);
 
 // Financial statements are accountant-and-above only; a plain MEMBER never
 // reaches this module.
@@ -62,6 +74,7 @@ router.get(
 router.get(
     '/aging',
     canViewReports(),
+    requireAnyFeature(['ACCOUNTING', 'OBLIGATIONS']) as any,
     validate(agingQuerySchema, 'query'),
     controller.aging.bind(controller) as any,
 );

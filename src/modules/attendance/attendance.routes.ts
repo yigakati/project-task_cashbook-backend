@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { AttendanceController } from './attendance.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
@@ -29,6 +30,12 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(AttendanceController);
 
 router.use(authenticate as any);
+router.use(requireFeature('TIME_ATTENDANCE') as any);
+// Leave, overtime, holidays and work reports are a sub-feature on top.
+router.use(
+    ['/leave-types', '/leave', '/overtime', '/holidays', '/work-reports'],
+    requireFeature('TIME_ATTENDANCE.LEAVE_OVERTIME') as any,
+);
 
 /*
  * Three tiers, and the distinction matters:

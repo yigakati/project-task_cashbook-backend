@@ -3,6 +3,7 @@ import { injectable, container } from 'tsyringe';
 import { StatusCodes } from 'http-status-codes';
 import { z } from 'zod';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
@@ -61,6 +62,7 @@ export const unitsOfMeasureRouter = Router({ mergeParams: true });
 const controller = container.resolve(UnitsOfMeasureController);
 
 unitsOfMeasureRouter.use(authenticate as any);
+unitsOfMeasureRouter.use(requireFeature('INVENTORY') as any);
 
 // Reading the vocabulary is for anyone who can see inventory.
 unitsOfMeasureRouter.get('/',

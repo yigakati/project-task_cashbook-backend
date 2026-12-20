@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { TargetsController } from './targets.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
@@ -30,6 +31,7 @@ const controller = container.resolve(TargetsController);
  */
 const router = Router({ mergeParams: true });
 router.use(authenticate as any);
+router.use(requireFeature('TARGETS') as any);
 
 const manage = requireWorkspaceMember(WorkspacePermission.MANAGE_TARGETS) as any;
 const member = requireWorkspaceMember() as any;

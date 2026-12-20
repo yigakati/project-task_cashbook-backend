@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { InventoryController } from './inventory.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { idempotency } from '../../middlewares/idempotency';
 import { validate, validateMultiple } from '../../middlewares/validate';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
@@ -26,6 +27,9 @@ const controller = container.resolve(InventoryController);
 
 // All inventory routes require authentication and workspace membership
 router.use(authenticate as any);
+router.use(requireFeature('INVENTORY') as any);
+// Item rentals are a sub-feature on top of Inventory.
+router.use('/rentals', requireFeature('INVENTORY.ITEM_RENTALS') as any);
 
 // ─── Items ─────────────────────────────────────────────
 

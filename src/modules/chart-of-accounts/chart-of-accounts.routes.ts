@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { ChartOfAccountsController } from './chart-of-accounts.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { validate } from '../../middlewares/validate';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { idempotency } from '../../middlewares/idempotency';
@@ -22,6 +23,7 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(ChartOfAccountsController);
 
 router.use(authenticate as any);
+router.use(requireFeature('ACCOUNTING') as any);
 
 // ─── Chart of accounts ────────────────────────────────────
 

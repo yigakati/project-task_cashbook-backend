@@ -3,6 +3,7 @@ import { container } from 'tsyringe';
 import { TicketingController } from './ticketing.controller';
 import { authenticate } from '../../middlewares/authenticate';
 import { requireTicketing } from '../../middlewares/authorize';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { WorkspacePermission as P } from '../../core/types/workspace-permissions';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
@@ -60,8 +61,9 @@ router.use(authenticate as any);
 // ─── Desk ─────────────────────────────────────────────
 
 // Answers "is ticketing on here, and what may I do?" — so "no" is an answer,
-// not a missing resource. Every other ticketing route still 404s when the
-// module is off; this one reports it, after the same membership check.
+// not an error. Every other ticketing route refuses when the module is off
+// (403 FEATURE_DISABLED, or 404 while the platform withholds it); this one
+// reports it, after the same membership check.
 router.get(
     '/access',
     requireTicketing(undefined, { reportDisabled: true }) as any,
@@ -298,15 +300,24 @@ router.delete(
 
 // ─── Memberships ──────────────────────────────────────
 
+/*
+ * TICKETING.MEMBERSHIPS is a sub-feature: it runs after requireTicketing, so a
+ * workspace without ticketing is answered by that guard first, and the
+ * resolved set is reused from the same request.
+ */
+const memberships = requireFeature('TICKETING.MEMBERSHIPS') as any;
+
 router.get(
     '/membership-tiers',
     requireTicketing(P.VIEW_TICKETING) as any,
+    memberships,
     controller.listTiers.bind(controller) as any,
 );
 
 router.post(
     '/membership-tiers',
     requireTicketing(P.MANAGE_MEMBERSHIPS) as any,
+    memberships,
     validate(createMembershipTierSchema),
     controller.createTier.bind(controller) as any,
 );
@@ -314,6 +325,7 @@ router.post(
 router.patch(
     '/membership-tiers/:tierId',
     requireTicketing(P.MANAGE_MEMBERSHIPS) as any,
+    memberships,
     validate(uuidParams('tierId'), 'params'),
     validate(updateMembershipTierSchema),
     controller.updateTier.bind(controller) as any,
@@ -330,6 +342,7 @@ router.patch(
 router.get(
     '/memberships/lookup',
     requireTicketing(P.SELL_TICKETS) as any,
+    memberships,
     validate(lookupMembershipSchema, 'query'),
     controller.lookupMembership.bind(controller) as any,
 );
@@ -337,6 +350,7 @@ router.get(
 router.get(
     '/memberships',
     requireTicketing(P.MANAGE_MEMBERSHIPS) as any,
+    memberships,
     validate(listMembershipsSchema, 'query'),
     controller.listMemberships.bind(controller) as any,
 );
@@ -344,6 +358,7 @@ router.get(
 router.post(
     '/memberships',
     requireTicketing(P.MANAGE_MEMBERSHIPS) as any,
+    memberships,
     idempotency('POST /workspaces/:workspaceId/ticketing/memberships') as any,
     validate(createMembershipSchema),
     controller.createMembership.bind(controller) as any,
@@ -352,6 +367,7 @@ router.post(
 router.get(
     '/memberships/:membershipId/usage',
     requireTicketing(P.MANAGE_MEMBERSHIPS) as any,
+    memberships,
     validate(uuidParams('membershipId'), 'params'),
     controller.getMembershipUsage.bind(controller) as any,
 );
@@ -359,6 +375,7 @@ router.get(
 router.patch(
     '/memberships/:membershipId',
     requireTicketing(P.MANAGE_MEMBERSHIPS) as any,
+    memberships,
     validate(uuidParams('membershipId'), 'params'),
     validate(updateMembershipSchema),
     controller.updateMembership.bind(controller) as any,
@@ -367,6 +384,7 @@ router.patch(
 router.post(
     '/memberships/:membershipId/renew',
     requireTicketing(P.MANAGE_MEMBERSHIPS) as any,
+    memberships,
     idempotency('POST /workspaces/:workspaceId/ticketing/memberships/:membershipId/renew') as any,
     validate(uuidParams('membershipId'), 'params'),
     validate(renewMembershipSchema),
@@ -399,6 +417,7 @@ router.get(
 router.get(
     '/analytics/memberships',
     requireTicketing(P.VIEW_TICKET_ANALYTICS) as any,
+    memberships,
     validate(analyticsRangeSchema, 'query'),
     controller.analyticsMemberships.bind(controller) as any,
 );

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { CashbooksController } from './cashbooks.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { validate } from '../../middlewares/validate';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
 import { requireWorkspaceMember, requireCashbookMember, requireBusinessWorkspace } from '../../middlewares/authorize';
@@ -42,6 +43,7 @@ router.post(
     '/workspace/:workspaceId/:cashbookId/integration/activate',
     requireWorkspaceMember(WorkspacePermission.MANAGE_API_KEYS) as any,
     requireBusinessWorkspace() as any,
+    requireFeature('DEVELOPER_API') as any,
     requireCashbookMember(CashbookPermission.VIEW_CASHBOOK) as any,
     cashbooksController.activateIntegration.bind(cashbooksController) as any,
 );

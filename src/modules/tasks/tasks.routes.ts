@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { TasksController } from './tasks.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
 import { validate } from '../../middlewares/validate';
@@ -27,6 +28,7 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(TasksController);
 
 router.use(authenticate as any);
+router.use(requireFeature('PROJECTS_TASKS') as any);
 
 /*
  * Every route is gated on USE_TASKS, which every role holds — the middleware is

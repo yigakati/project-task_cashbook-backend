@@ -3,6 +3,7 @@ import { injectable, container } from 'tsyringe';
 import { StatusCodes } from 'http-status-codes';
 import { z } from 'zod';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature, requireGlobalFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { idempotency } from '../../middlewares/idempotency';
@@ -185,11 +186,17 @@ export const agreementsRouter = Router({ mergeParams: true });
 const controller = container.resolve(AgreementsController);
 
 agreementsRouter.use(authenticate as any);
+// Everything after the proposal is person-scoped (vendor, buyer, borrower):
+// only the platform kill-switch applies. The proposal itself is made FROM a
+// workspace, so it also needs the sub-feature on there (below).
+agreementsRouter.use('/stock-requests', requireGlobalFeature('INVENTORY.STOCK_TRANSFERS') as any);
+agreementsRouter.use('/rental-agreements', requireGlobalFeature('INVENTORY.ITEM_RENTALS') as any);
 
 // ─── Proposal (workspace-scoped: the request/offer originates here) ──
 
 agreementsRouter.post('/stock-requests',
     requireWorkspaceMember(WorkspacePermission.MANAGE_INVENTORY) as any,
+    requireFeature('INVENTORY.STOCK_TRANSFERS') as any,
     idempotency('POST /agreements/stock-requests') as any,
     validate(createStockRequestSchema),
     controller.createStockRequest.bind(controller) as any,
@@ -197,6 +204,7 @@ agreementsRouter.post('/stock-requests',
 
 agreementsRouter.post('/rental-agreements/:itemId',
     requireWorkspaceMember(WorkspacePermission.MANAGE_INVENTORY) as any,
+    requireFeature('INVENTORY.ITEM_RENTALS') as any,
     idempotency('POST /agreements/rental-agreements/:itemId') as any,
     validate(createRentalAgreementSchema),
     controller.proposeAgreement.bind(controller) as any,
@@ -217,12 +225,22 @@ agreementsRouter.get('/stock-requests/:transferId/send-options',
     controller.getSendOptions.bind(controller) as any,
 );
 
+// Shipping draws on the sender's own stock, so the sender's workspace must
+// have stock transfers on: validated first, so the guard reads a checked id
+// (as shared-entry and peer-link accepts do), and before idempotency, so a
+// refusal is never replayed as a cached answer.
 agreementsRouter.post('/stock-requests/:transferId/send',
-    idempotency('POST /agreements/stock-requests/:transferId/send') as any,
     validate(respondStockRequestSchema),
+    requireFeature('INVENTORY.STOCK_TRANSFERS', {
+        workspaceFrom: (req) => (req.body as { senderWorkspaceId?: string }).senderWorkspaceId ?? null,
+    }) as any,
+    idempotency('POST /agreements/stock-requests/:transferId/send') as any,
     controller.sendStock.bind(controller) as any,
 );
 
+// Confirming receipt stays on the platform-wide check only: stock already
+// SENT is physically on its way, and must be receivable even if the buyer
+// switched the module off while it was in transit.
 agreementsRouter.post('/stock-requests/:transferId/receive',
     idempotency('POST /agreements/stock-requests/:transferId/receive') as any,
     controller.receiveStock.bind(controller) as any,
