@@ -22,6 +22,7 @@
     "repair:balances:apply": "tsx scripts/repair-financial-balances.ts --apply",
     "seed": "tsx prisma/seed.ts",
     "backfill:ledger": "tsx scripts/backfill-ledger.ts",
+    "features:backfill": "tsx src/scripts/backfill-workspace-features.ts",
     "preflight:baseline": "tsx scripts/preflight-baseline.ts",
     "export:data": "tsx scripts/export-data.ts",
     "build:scripts": "tsc -p tsconfig.scripts.json",

@@ -11,6 +11,7 @@ import {
 } from '../../core/ledger/coa.seed';
 import { logger } from '../../utils/logger';
 import { ReviewAccountDemoSeeder } from './review-account-demo.seed';
+import { seedDefaultWorkspaceFeatures } from '../../core/features/workspace-feature-seed';
 
 /** Serialises every replica's attempt per account; held only for the transaction. */
 const lockKeyFor = (email: string) => `bootstrap:review-account:${email}`;
@@ -140,6 +141,7 @@ export class ReviewAccountService {
         if (initialProblems.length === 0) {
             if (!wantDemo) return { status: 'unchanged', email };
             const existing = await this.find(this.prisma, email);
+            if (existing) await this.demoSeeder.ensureDemoFeatures(existing.id);
             if (existing && (await this.demoSeeder.needsDemoData(existing.id))) {
                 const seeded = await this.demoSeeder.seedIfEmpty(existing.id);
                 if (seeded) {
@@ -181,6 +183,7 @@ export class ReviewAccountService {
             if (user && (await this.demoSeeder.seedIfEmpty(user.id))) {
                 result.demoSeeded = true;
             }
+            if (user) await this.demoSeeder.ensureDemoFeatures(user.id);
         }
 
         return result;
@@ -294,6 +297,7 @@ export class ReviewAccountService {
                         },
                     });
                     await provisionWorkspaceAccounting(tx, workspace.id, currency);
+                    await seedDefaultWorkspaceFeatures(tx, workspace.id, WorkspaceType.PERSONAL);
                     await seedDefaultWalletAccounts(tx, workspace.id, currency, user.id);
                     await seedDefaultCashbook(tx, workspace.id, currency, user.id);
                 }

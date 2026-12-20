@@ -43,6 +43,7 @@ import {
 } from '../../core/ledger/coa.seed';
 import { encryptAppleToken, exchangeAppleCode } from './apple.provider';
 import { currencyForCountry } from '../../core/finance';
+import { seedDefaultWorkspaceFeatures } from '../../core/features/workspace-feature-seed';
 
 const SUSPICIOUS_FAILURE_THRESHOLD = 5;
 const OTP_TTL_SECONDS = 15 * 60; // 15 minutes
@@ -93,6 +94,7 @@ export class AuthService {
                 },
             });
             await provisionWorkspaceAccounting(tx, personalWorkspace.id, baseCurrency);
+            await seedDefaultWorkspaceFeatures(tx, personalWorkspace.id, WorkspaceType.PERSONAL);
             await seedDefaultWalletAccounts(tx, personalWorkspace.id, baseCurrency, user.id);
             await seedDefaultCashbook(tx, personalWorkspace.id, baseCurrency, user.id);
 
@@ -430,6 +432,7 @@ export class AuthService {
             personalWorkspace.id,
             personalWorkspace.defaultCurrency,
         );
+        await seedDefaultWorkspaceFeatures(tx, personalWorkspace.id, WorkspaceType.PERSONAL);
         await seedDefaultWalletAccounts(
             tx,
             personalWorkspace.id,
