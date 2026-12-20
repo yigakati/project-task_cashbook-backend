@@ -10,7 +10,10 @@ export class WorkspacesController {
 
     async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
-            const workspaces = await this.workspacesService.getUserWorkspaces(req.user.userId);
+            const workspaces = await this.workspacesService.getUserWorkspaces(
+                req.user.userId,
+                req.user.isSuperAdmin,
+            );
             res.status(StatusCodes.OK).json({
                 success: true,
                 message: 'Workspaces retrieved successfully',

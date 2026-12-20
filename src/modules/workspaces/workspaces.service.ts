@@ -12,16 +12,54 @@ import {
     seedDefaultWalletAccounts,
     seedDefaultCashbook,
 } from '../../core/ledger/coa.seed';
+import { seedDefaultWorkspaceFeatures } from '../../core/features/workspace-feature-seed';
+import { FeatureResolverService } from '../../core/features/feature-resolver.service';
+import { toLegacyFeatureList } from '../../core/authz/workspace-features';
 
 @injectable()
 export class WorkspacesService {
     constructor(
         private workspacesRepository: WorkspacesRepository,
         @inject('PrismaClient') private prisma: PrismaClient,
+        private featureResolver: FeatureResolverService,
     ) { }
 
-    async getUserWorkspaces(userId: string) {
-        return this.workspacesRepository.findUserWorkspaces(userId);
+    /**
+     * Every workspace the user owns or belongs to, each with
+     * `resolvedFeatures` (every catalog feature as THIS caller sees it) and
+     * the legacy `features` list older clients still read.
+     *
+     * All workspaces are resolved together — one cached platform read and at
+     * most one plan query — never once per workspace.
+     */
+    async getUserWorkspaces(userId: string, claimsSuperAdmin = false) {
+        const [{ owned, member }, isSuperAdmin] = await Promise.all([
+            this.workspacesRepository.findUserWorkspaces(userId),
+            // The JWT claim can outlive a revoked grant, so elevation is
+            // re-checked against the database; a non-admin claim costs nothing.
+            claimsSuperAdmin
+                ? this.prisma.user
+                      .findUnique({ where: { id: userId }, select: { isSuperAdmin: true } })
+                      .then((u) => u?.isSuperAdmin === true)
+                : Promise.resolve(false),
+        ]);
+
+        // An owner is also an OWNER member, so a workspace can be in both
+        // lists; resolve each one once.
+        const unique = [...new Map([...owned, ...member].map((w) => [w.id, w])).values()];
+        const resolved = await this.featureResolver.resolveForWorkspaces(unique, { userId, isSuperAdmin });
+        const hydrate = <W extends (typeof owned)[number] | (typeof member)[number]>(w: W) => {
+            const resolvedFeatures = resolved.get(w.id)!;
+            return {
+                ...w,
+                // Legacy clients read this list: derive it from the same
+                // resolution so the two can never disagree for this caller.
+                features: toLegacyFeatureList(w.features, resolvedFeatures),
+                resolvedFeatures,
+            };
+        };
+
+        return { owned: owned.map(hydrate), member: member.map(hydrate) };
     }
 
     async getWorkspace(workspaceId: string, userId: string) {
@@ -75,6 +113,9 @@ export class WorkspacesService {
                     role: WorkspaceRole.OWNER,
                 },
             });
+
+            // Saved feature state from the platform defaults for a business.
+            await seedDefaultWorkspaceFeatures(tx, ws.id, WorkspaceType.BUSINESS);
 
             // The workspace's own identity — who it is when it appears in
             // someone else's books, and the issuer half of its invoices.
