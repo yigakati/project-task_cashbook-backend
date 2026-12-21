@@ -48,6 +48,7 @@ const ADMIN_SENSITIVE_REASONS: ReadonlySet<FeatureBlockReason> = new Set<Feature
 const ROOT_REASON_MESSAGES: Partial<Record<FeatureBlockReason, string>> = {
     WORKSPACE_DISABLED: 'is not enabled for this workspace',
     PARENT_DISABLED: 'is not enabled for this workspace',
+    DEPENDENCY_DISABLED: 'is not enabled for this workspace',
     WORKSPACE_TYPE_UNSUPPORTED: 'is not available for this type of workspace',
     ADMIN_FORCE_DISABLED: 'has been turned off for this workspace by InChange',
     PLATFORM_ROLLED_BACK: 'is temporarily unavailable',
@@ -56,20 +57,32 @@ const ROOT_REASON_MESSAGES: Partial<Record<FeatureBlockReason, string>> = {
 };
 
 /**
- * The block that actually stops this feature: for a sub-feature blocked only
- * because its parent is, the parent's own reason (walking up as far as needed).
+ * The block that actually stops this feature: walks up disabled parents
+ * (`PARENT_DISABLED`) and disabled hard dependencies (`DEPENDENCY_DISABLED`)
+ * to the root cause (e.g. OBLIGATIONS force-disabled underneath INVOICING.CATALOG).
  */
 export function rootBlock(
     map: ResolvedFeatureMap,
     key: FeatureKeyId,
 ): { key: FeatureKeyId; feature: ResolvedFeature } {
     let current: FeatureKeyId = key;
+    const visited = new Set<FeatureKeyId>();
     for (;;) {
+        visited.add(current);
         const feature = map[current];
-        const parent = getFeatureDefinition(current).parentKey;
-        if (feature?.reason === 'PARENT_DISABLED' && parent) {
-            current = parent;
+        const def = getFeatureDefinition(current);
+        if (feature?.reason === 'PARENT_DISABLED' && def.parentKey && !visited.has(def.parentKey)) {
+            current = def.parentKey;
             continue;
+        }
+        if (feature?.reason === 'DEPENDENCY_DISABLED') {
+            const blockedDep = def.requires.find(
+                (req) => req !== def.parentKey && map[req]?.enabled !== true && !visited.has(req),
+            );
+            if (blockedDep) {
+                current = blockedDep;
+                continue;
+            }
         }
         return { key: current, feature };
     }
@@ -91,9 +104,11 @@ export function featureBlockedError(
     }
 
     const what = ROOT_REASON_MESSAGES[rootReason] ?? 'is not available';
-    const subject =
-        root.key === key ? label : `${label} needs ${getFeatureDefinition(root.key).label}, which`;
-    return new FeatureDisabledError(`${subject} ${what}.`, {
+    const message =
+        root.key === key
+            ? `${label} ${what}.`
+            : `${label} cannot be used because ${getFeatureDefinition(root.key).label} ${what}.`;
+    return new FeatureDisabledError(message, {
         feature: key,
         reason: feature?.reason ?? rootReason,
         statusMessage: root.feature?.statusMessage ?? feature?.statusMessage ?? null,

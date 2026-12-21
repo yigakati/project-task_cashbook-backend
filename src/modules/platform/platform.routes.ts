@@ -51,8 +51,8 @@ router.get(
 );
 
 // A platform override on one organisation's feature: `{ featureKey,
-// adminOverride, reason? }` for any toggleable feature, or the original
-// `{ feature: 'TICKETING', enabled }` the current console still sends.
+// adminOverride, reason? }` for any toggleable feature, or the legacy
+// `{ feature: 'TICKETING', enabled }` format retained for older clients.
 router.patch(
     '/workspaces/:workspaceId/features',
     validate(uuidParams('workspaceId'), 'params'),

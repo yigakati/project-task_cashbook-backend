@@ -327,8 +327,8 @@ export class WorkspacesService {
 
         if (quickSetup.ticketing?.provisionDefaultDesk) {
             await provisionTicketDeskWithin(tx, workspaceId, defaultCurrency, userId, {
-                cashbookName: quickSetup.ticketing.gateCashbookName,
-                categoryName: quickSetup.ticketing.revenueCategoryName,
+                cashbookName: quickSetup.ticketing.gateCashbookName || 'Gate / Tickets',
+                categoryName: quickSetup.ticketing.revenueCategoryName || 'Ticket Sales',
             });
         }
     }

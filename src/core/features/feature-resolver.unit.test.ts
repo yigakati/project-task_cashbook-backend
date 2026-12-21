@@ -481,6 +481,88 @@ describe('layer 5E — HIDDEN', () => {
     });
 });
 
+describe('layer 3b — hard cross-module dependency cascade (M1)', () => {
+    it('disables INVOICING, INVOICING.CATALOG, and EXPENSE_CLAIMS when OBLIGATIONS is force-disabled', () => {
+        const res = resolve({
+            rows: {
+                OBLIGATIONS: { enabled: true, adminOverride: 'FORCE_DISABLE' },
+                INVOICING: { enabled: true },
+                'INVOICING.CATALOG': { enabled: true },
+                PROJECTS_TASKS: { enabled: true },
+                'PROJECTS_TASKS.EXPENSE_CLAIMS': { enabled: true },
+            },
+        });
+        expect(res.OBLIGATIONS).toMatchObject({
+            enabled: false,
+            canToggle: false,
+            reason: 'ADMIN_FORCE_DISABLED',
+        });
+        expect(res.INVOICING).toMatchObject({
+            enabled: false,
+            canToggle: false,
+            reason: 'DEPENDENCY_DISABLED',
+        });
+        expect(res['INVOICING.CATALOG']).toMatchObject({
+            enabled: false,
+            reason: 'PARENT_DISABLED',
+        });
+        expect(res['PROJECTS_TASKS.EXPENSE_CLAIMS']).toMatchObject({
+            enabled: false,
+            canToggle: false,
+            reason: 'DEPENDENCY_DISABLED',
+        });
+        expect(res.PROJECTS_TASKS.enabled).toBe(true);
+    });
+
+    it('cascades ROLLED_BACK OBLIGATIONS to INVOICING for regular users, but lets opted-in superadmins preview both', () => {
+        const rows = {
+            OBLIGATIONS: { enabled: true, source: 'ADMIN_PREVIEW_TOGGLE' as const },
+            INVOICING: { enabled: true },
+            'INVOICING.CATALOG': { enabled: true },
+        };
+        const plat = { OBLIGATIONS: { lifecycle: 'ROLLED_BACK' as const } };
+
+        const regular = resolve({ actor: REGULAR, platform: plat, rows });
+        expect(regular.OBLIGATIONS).toMatchObject({ enabled: false, reason: 'PLATFORM_ROLLED_BACK' });
+        expect(regular.INVOICING).toMatchObject({
+            enabled: false,
+            canToggle: false,
+            reason: 'DEPENDENCY_DISABLED',
+        });
+        expect(regular['INVOICING.CATALOG']).toMatchObject({
+            enabled: false,
+            reason: 'PARENT_DISABLED',
+        });
+
+        const admin = resolve({ actor: SUPER, platform: plat, rows });
+        expect(admin.OBLIGATIONS).toMatchObject({ enabled: true, isAdminPreview: true });
+        expect(admin.INVOICING.enabled).toBe(true);
+        expect(admin['INVOICING.CATALOG'].enabled).toBe(true);
+    });
+
+    it('preserves PLAN_REQUIRED and canToggle when OBLIGATIONS is merely WORKSPACE_DISABLED', () => {
+        const res = resolve({
+            platform: { INVOICING: { minPlan: 'GROWTH' } },
+            rows: { OBLIGATIONS: { enabled: false }, INVOICING: { enabled: false } },
+            ownerPlan: 'FREE',
+            planLimitsEnforced: true,
+        });
+        expect(res.INVOICING).toMatchObject({
+            enabled: false,
+            reason: 'PLAN_REQUIRED',
+        });
+
+        const toggleable = resolve({
+            rows: { OBLIGATIONS: { enabled: false }, INVOICING: { enabled: false } },
+        });
+        expect(toggleable.INVOICING).toMatchObject({
+            enabled: false,
+            canToggle: true,
+            reason: 'WORKSPACE_DISABLED',
+        });
+    });
+});
+
 describe('helpers', () => {
     it('orders plans', () => {
         expect(planMeetsMinimum('FREE', 'FREE')).toBe(true);

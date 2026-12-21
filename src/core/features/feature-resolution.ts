@@ -39,6 +39,7 @@ export type FeatureBlockReason =
     | 'ADMIN_GRANT_REQUIRED'
     | 'PLAN_REQUIRED'
     | 'PARENT_DISABLED'
+    | 'DEPENDENCY_DISABLED'
     | 'WORKSPACE_DISABLED';
 
 export interface ResolvedFeature {
@@ -325,6 +326,36 @@ export function resolveFeatureSet(input: FeatureResolutionInput): ResolvedFeatur
                 reason: 'PARENT_DISABLED',
             };
             continue;
+        }
+
+        // Layer 3b — a feature is never active while any hard dependency is not
+        // (e.g. INVOICING or EXPENSE_CLAIMS when OBLIGATIONS is force-disabled or
+        // rolled back). Catalog order guarantees every `requires` key is resolved
+        // before its dependents (enforced by feature-catalog.test.ts).
+        const blockedDep = def.requires.find(
+            (req) => req !== def.parentKey && out[req]?.enabled !== true,
+        );
+        if (blockedDep) {
+            const depToggleable = out[blockedDep]?.canToggle !== false;
+            if (evaluated.enabled) {
+                out[def.key] = {
+                    ...common,
+                    ...evaluated,
+                    enabled: false,
+                    canToggle: depToggleable ? evaluated.canToggle : false,
+                    isAdminPreview: false,
+                    reason: 'DEPENDENCY_DISABLED',
+                };
+                continue;
+            }
+            if (!depToggleable && evaluated.canToggle) {
+                out[def.key] = {
+                    ...common,
+                    ...evaluated,
+                    canToggle: false,
+                };
+                continue;
+            }
         }
 
         out[def.key] = { ...common, ...evaluated };

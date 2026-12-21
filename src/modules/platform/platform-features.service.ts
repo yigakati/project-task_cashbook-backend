@@ -156,7 +156,13 @@ export class PlatformFeaturesService {
                 ...(dto.defaultPersonal !== undefined ? { defaultPersonal: dto.defaultPersonal } : {}),
                 ...(dto.defaultBusiness !== undefined ? { defaultBusiness: dto.defaultBusiness } : {}),
                 ...(dto.minPlan !== undefined ? { minPlan: dto.minPlan } : {}),
-                ...(dto.statusMessage !== undefined ? { statusMessage: dto.statusMessage || null } : {}),
+                // Clear a stale rollback/coming-soon notice when moving back to
+                // PUBLISHED unless the request supplies a new one.
+                ...(dto.statusMessage !== undefined
+                    ? { statusMessage: dto.statusMessage || null }
+                    : lifecycleChanged && dto.lifecycle === 'PUBLISHED'
+                      ? { statusMessage: null }
+                      : {}),
                 ...(lifecycleChanged && dto.lifecycle === 'PUBLISHED' ? { publishedAt: now } : {}),
                 ...(lifecycleChanged && before.lifecycle === 'PUBLISHED' ? { unpublishedAt: now } : {}),
                 // The reason describes the current rollback only.
@@ -196,9 +202,9 @@ export class PlatformFeaturesService {
         // After commit, so no pod can re-cache the old row from this write.
         this.resolver.invalidatePlatformFeatureCache();
 
-        // Sub-features follow their parent off in the resolver (layer 3).
-        // Features that merely require this one (Invoicing on Obligations) do
-        // not, so they are listed apart for the admin to decide on.
+        // Both sub-features (PARENT_DISABLED) and hard-requiring modules
+        // (DEPENDENCY_DISABLED, e.g. Invoicing on Obligations) cascade offline
+        // in the resolver while this feature is withdrawn.
         const withdrawn = after.lifecycle !== 'PUBLISHED' && after.lifecycle !== 'BETA';
         const descendants: FeatureKeyId[] = [];
         for (const queue = [key]; queue.length; ) {
@@ -219,6 +225,7 @@ export class PlatformFeaturesService {
             : [];
         const affectedChildren = live.filter((r) => descendants.includes(r.key as FeatureKeyId));
         const liveDependents = live.filter((r) => requiring.includes(r.key as FeatureKeyId));
+        const labelOf = (k: string) => getFeatureDefinition(k as FeatureKeyId).label;
 
         return {
             feature: after,
@@ -229,10 +236,10 @@ export class PlatformFeaturesService {
                 ? {
                       warning: [
                           affectedChildren.length
-                              ? `Unavailable with it: ${affectedChildren.map((c) => c.key).join(', ')}.`
+                              ? `Unavailable with it: ${affectedChildren.map((c) => labelOf(c.key)).join(', ')}.`
                               : null,
                           liveDependents.length
-                              ? `Still live but requiring it: ${liveDependents.map((c) => c.key).join(', ')}.`
+                              ? `Also unavailable while this is off (require it): ${liveDependents.map((d) => labelOf(d.key)).join(', ')}.`
                               : null,
                       ].filter(Boolean).join(' '),
                   }

@@ -6,7 +6,11 @@ import { peekRedisClient } from '../../config/redis';
 import { logger } from '../../utils/logger';
 import { NotFoundError } from '../errors/AppError';
 import { isInForce } from '../billing/entitlements';
-import { type FeatureKeyId, getFeatureDefinition } from './feature-catalog';
+import {
+    type FeatureKeyId,
+    getFeatureDefinition,
+    getTransitiveDependencies,
+} from './feature-catalog';
 import {
     type FeatureActor,
     type PlanId,
@@ -275,8 +279,7 @@ export class FeatureResolverService {
         const out = new Set<string>();
         if (ids.length === 0) return out;
 
-        const chain: string[] = [];
-        for (let k: FeatureKeyId | null = key; k; k = getFeatureDefinition(k).parentKey) chain.push(k);
+        const chain: FeatureKeyId[] = [...getTransitiveDependencies(key), key];
 
         for (let i = 0; i < ids.length; i += 500) {
             const rows = await db.workspace.findMany({
