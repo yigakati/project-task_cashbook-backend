@@ -11,6 +11,7 @@
  * type, and the routes file carried a comment claiming the order was already
  * correct — so the only thing that can hold this is a request.
  */
+import { randomUUID } from 'node:crypto';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
@@ -91,5 +92,44 @@ describe('entry delete requests', () => {
 
         expect(res.status).toBe(200);
         expect(Array.isArray(res.body.data)).toBe(true);
+    });
+});
+
+describe('invoice routes', () => {
+    it('keep the literal report and settings paths ahead of /:invoiceId', async () => {
+        for (const path of ['reports/summary', 'reports/overdue', 'settings/current']) {
+            const res = await request(app)
+                .get(`/api/v1/workspaces/${workspaceId}/invoices/${path}`)
+                .set('Cookie', cookie);
+            expect(res.status, path).toBe(200);
+        }
+    });
+
+    it('answer 400 naming invoiceId, not a Prisma 500, when the id is not a uuid', async () => {
+        // "new" is what a client sends when it opens /invoices/new as if it were an id.
+        const base = `/api/v1/workspaces/${workspaceId}/invoices`;
+        const calls: Array<['get' | 'patch' | 'delete' | 'post', string]> = [
+            ['get', `${base}/new`],
+            ['get', `${base}/not-a-uuid/document`],
+            ['get', `${base}/not-a-uuid/pdf`],
+            ['patch', `${base}/not-a-uuid`],
+            ['delete', `${base}/not-a-uuid`],
+            ['post', `${base}/not-a-uuid/send`],
+            ['post', `${base}/not-a-uuid/void`],
+        ];
+        for (const [method, path] of calls) {
+            const res = await request(app)[method](path).set('Cookie', cookie).send({});
+            expect(res.status, `${method.toUpperCase()} ${path}`).toBe(400);
+            expect(res.body.code).toBe('VALIDATION_ERROR');
+            expect(Object.keys(res.body.errors ?? {})).toContain('invoiceId');
+        }
+    });
+
+    it('still looks up a well-formed invoice id', async () => {
+        const res = await request(app)
+            .get(`/api/v1/workspaces/${workspaceId}/invoices/${randomUUID()}`)
+            .set('Cookie', cookie);
+
+        expect(res.status).toBe(404);
     });
 });
