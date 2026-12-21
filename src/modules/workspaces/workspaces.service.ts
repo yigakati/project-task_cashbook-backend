@@ -35,6 +35,11 @@ const QUICK_SETUP_FEATURES: Partial<Record<keyof QuickSetupDto, FeatureKeyId>> =
     attendance: 'TIME_ATTENDANCE',
 };
 import { toLegacyFeatureList } from '../../core/authz/workspace-features';
+import {
+    assertBusinessNameAvailable,
+    duplicateWorkspaceNameError,
+    isBusinessNameConflict,
+} from './workspace-name';
 
 @injectable()
 export class WorkspacesService {
@@ -102,6 +107,9 @@ export class WorkspacesService {
     ) {
         const defaultCurrency = assertSupportedBaseCurrency(dto.defaultCurrency || 'UGX');
         const workspace = await this.prisma.$transaction(async (tx) => {
+            // A name already in use is the most common refusal: answer it
+            // before the plan count, and before anything is written.
+            await assertBusinessNameAvailable(tx, userId, dto.name);
             if (config.PLAN_LIMITS_ENFORCED) {
                 // One account's creations in a row, so two at once can't both
                 // pass the count below.
@@ -208,6 +216,10 @@ export class WorkspacesService {
             });
 
             return ws;
+        }).catch((error: unknown) => {
+            // Two creates racing past the check: the unique index decides.
+            if (isBusinessNameConflict(error)) throw duplicateWorkspaceNameError(dto.name);
+            throw error;
         });
 
         const resolvedFeatures = await this.featureResolver.resolveWorkspaceFeatures(
@@ -360,9 +372,21 @@ export class WorkspacesService {
             }
         }
 
-        const updated = await this.workspacesRepository.update(workspaceId, {
-            ...(dto.name !== undefined && { name: dto.name }),
-        });
+        if (dto.name !== undefined && workspace.type === WorkspaceType.BUSINESS) {
+            // Scoped to the workspace's owner, whoever renames it.
+            await assertBusinessNameAvailable(this.prisma, workspace.ownerId, dto.name, workspaceId);
+        }
+
+        const updated = await this.workspacesRepository
+            .update(workspaceId, {
+                ...(dto.name !== undefined && { name: dto.name }),
+            })
+            .catch((error: unknown) => {
+                if (dto.name !== undefined && isBusinessNameConflict(error)) {
+                    throw duplicateWorkspaceNameError(dto.name);
+                }
+                throw error;
+            });
 
         await this.prisma.auditLog.create({
             data: {

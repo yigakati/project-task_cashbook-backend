@@ -55,8 +55,22 @@ export const quickSetupSchema = z
  * seeds the platform's business defaults). The wizard adds the optional rest;
  * all of it is applied in the one transaction that creates the workspace.
  */
+/**
+ * A workspace name as stored and compared: trimmed, with runs of whitespace
+ * collapsed to one space (`"  Acme   Ltd "` → `"Acme Ltd"`). Business names
+ * are then unique per owner ignoring case (migration 0044).
+ */
+export function normalizeWorkspaceName(name: string): string {
+    return name.replace(/\s+/g, ' ').trim();
+}
+
+const workspaceName = z
+    .string()
+    .transform(normalizeWorkspaceName)
+    .pipe(z.string().min(1, 'Workspace name is required').max(200));
+
 export const createWorkspaceSchema = z.object({
-    name: z.string().min(1, 'Workspace name is required').max(200),
+    name: workspaceName,
     type: z.literal('BUSINESS'),
     defaultCurrency: eastAfricanCurrency.default('UGX'),
     timezone: z
@@ -74,7 +88,7 @@ export const createWorkspaceSchema = z.object({
 });
 
 export const updateWorkspaceSchema = z.object({
-    name: z.string().min(1).max(200).optional(),
+    name: workspaceName.optional(),
     defaultCurrency: eastAfricanCurrency.optional(),
 });
 
