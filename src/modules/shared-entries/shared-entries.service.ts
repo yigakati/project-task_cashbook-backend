@@ -7,11 +7,26 @@ import { CashbookPermission, hasPermission } from '../../core/types/permissions'
 import { WorkspacePermission, hasWorkspacePermission } from '../../core/types/workspace-permissions';
 import { acquireLocks } from '../../core/db/locks';
 import { withFinancialTransaction } from '../../core/db/transaction';
+import {
+    canManageWorkspaceFeaturesFromRecord,
+    ensureOrAutoUnlockFeature,
+    previewAutoUnlockForWorkspaces,
+} from '../../core/features/auto-unlock';
+import { WORKSPACE_FEATURE_RESOLVE_SELECT } from '../../core/features/feature-resolver.service';
 import { entryRecipient } from './shared-entries.lifecycle';
 import { AcceptSharedEntryDto, SharedEntryQueryDto } from './shared-entries.dto';
 
 const bookInclude = {
     workspace: { include: { members: true } },
+    members: true,
+} satisfies Prisma.CashbookInclude;
+const destinationBookInclude = {
+    workspace: {
+        include: {
+            members: true,
+            features: { select: WORKSPACE_FEATURE_RESOLVE_SELECT },
+        },
+    },
     members: true,
 } satisfies Prisma.CashbookInclude;
 type DestinationBook = Prisma.CashbookGetPayload<{ include: typeof bookInclude }>;
@@ -111,12 +126,32 @@ export class SharedEntriesService {
                 workspaceId: { not: share.sourceWorkspaceId },
                 workspace: { isActive: true, OR: [{ ownerId: userId }, { members: { some: { userId } } }] },
             },
-            include: bookInclude, orderBy: { name: 'asc' },
+            include: destinationBookInclude, orderBy: { name: 'asc' },
         });
-        return books.filter(b => canPost(b, userId)).map(b => ({
-            id: b.id, name: b.name, currency: b.currency, allowBackdate: b.allowBackdate,
-            workspaceId: b.workspaceId, workspaceName: b.workspace.name, workspaceType: b.workspace.type,
-        }));
+        const eligible = books.filter(b => canPost(b, userId));
+        const uniqueWorkspaces = [
+            ...new Map(eligible.map(b => [b.workspaceId, b.workspace])).values(),
+        ];
+        const previews = await previewAutoUnlockForWorkspaces(
+            this.prisma,
+            uniqueWorkspaces,
+            userId,
+            'CASHBOOKS.SHARED_ENTRIES',
+        );
+        return eligible.map(b => {
+            const preview = previews.get(b.workspaceId);
+            return {
+                id: b.id, name: b.name, currency: b.currency, allowBackdate: b.allowBackdate,
+                workspaceId: b.workspaceId, workspaceName: b.workspace.name, workspaceType: b.workspace.type,
+                willAutoUnlockFeatures: preview?.willAutoUnlockFeatures ?? [],
+                ...(preview?.autoUnlockBlockedReason
+                    ? {
+                          autoUnlockBlockedReason: preview.autoUnlockBlockedReason,
+                          autoUnlockBlockedMessage: preview.autoUnlockBlockedMessage,
+                      }
+                    : {}),
+            };
+        });
     }
 
     private async destination(tx: Prisma.TransactionClient, share: { currency: string; sourceWorkspaceId: string }, bookId: string, userId: string) {
@@ -153,7 +188,7 @@ export class SharedEntriesService {
     async accept(id: string, userId: string, dto: AcceptSharedEntryDto) {
         return withFinancialTransaction(this.prisma, async tx => {
             const probe = await this.owned(tx, id, userId);
-            if (probe.status === 'ACCEPTED') return { entryId: probe.acceptedEntryId, alreadyAccepted: true };
+            if (probe.status === 'ACCEPTED') return { entryId: probe.acceptedEntryId, alreadyAccepted: true, autoUnlockedFeatures: [] };
             if (!probe.sourceEntryId) throw new ConflictError('The source entry is no longer available');
             // Fail before locking any destination resources the caller cannot
             // use. Revalidate under the locks below for revocation/archive races.
@@ -174,7 +209,7 @@ export class SharedEntriesService {
             await tx.$queryRaw`SELECT id FROM shared_entries WHERE id = ${id}::uuid FOR UPDATE`;
             const share = await this.owned(tx, id, userId);
             // Durable idempotency, including retries with a fresh HTTP key.
-            if (share.status === 'ACCEPTED') return { entryId: share.acceptedEntryId, alreadyAccepted: true };
+            if (share.status === 'ACCEPTED') return { entryId: share.acceptedEntryId, alreadyAccepted: true, autoUnlockedFeatures: [] };
             if (share.status !== 'PENDING') throw new ConflictError('This shared entry has already been handled');
             if (!share.sourceEntryId) throw new ConflictError('The source entry is no longer available');
             const source = await tx.entry.findUniqueOrThrow({ where: { id: share.sourceEntryId }, select: sourceSelect });
@@ -191,6 +226,15 @@ export class SharedEntriesService {
                 const obligation = await tx.cashbookObligation.findUnique({ where: { id: dto.obligationId }, select: { peerLinkId: true } });
                 if (obligation?.peerLinkId) throw new AppError('Use the linked loan settlement flow for this obligation', 400, 'PEER_SETTLEMENT_REQUIRED');
             }
+            const { unlockedKeys } = await ensureOrAutoUnlockFeature(tx, {
+                workspaceId: book.workspaceId,
+                featureKey: 'CASHBOOKS.SHARED_ENTRIES',
+                actor: userId,
+                reason: 'SHARED_ENTRY_ACCEPTED',
+                canManageWorkspaceFeatures: canManageWorkspaceFeaturesFromRecord(book.workspace, userId),
+                triggerResource: 'shared_entry',
+                triggerResourceId: id,
+            });
             // Reuse a reciprocal contact only if it already exists in the
             // chosen workspace. Never copy another tenant's contact identifier.
             const contact = await tx.contact.findFirst({
@@ -212,7 +256,7 @@ export class SharedEntriesService {
                     senderName: share.senderName, originalEntryDate: share.entryDate.toISOString(),
                 } },
             });
-            return { entryId: entry.id, alreadyAccepted: false };
+            return { entryId: entry.id, alreadyAccepted: false, autoUnlockedFeatures: unlockedKeys };
         });
     }
 

@@ -85,11 +85,14 @@ const cashbookIdFromBody = (req: Request, _res: Response, next: NextFunction) =>
     next();
 };
 
+// Person-scoped inbox: only the platform kill-switch applies here. Accepting
+// into a book runs ensureOrAutoUnlockFeature inside the accept transaction,
+// which enforces platform/override/RBAC guardrails and auto-unlocks
+// OBLIGATIONS + OBLIGATIONS.PEER_LINKS when eligible.
 peerLinksRouter.post('/:peerLinkId/accept',
     validateMultiple({ body: respondPeerLinkSchema }),
     cashbookIdFromBody,
     requireCashbookMember(CashbookPermission.MANAGE_OBLIGATIONS) as any,
-    requireFeature('OBLIGATIONS.PEER_LINKS') as any,
     idempotency('POST /peer-links/:peerLinkId/accept') as any,
     controller.acceptPeerLink.bind(controller) as any,
 );

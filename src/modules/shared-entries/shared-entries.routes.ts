@@ -4,11 +4,7 @@ import { authenticate } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
 import { idempotency } from '../../middlewares/idempotency';
-import {
-    requireFeature,
-    requireGlobalFeature,
-    workspaceOfBodyCashbook,
-} from '../../middlewares/requireFeature';
+import { requireGlobalFeature } from '../../middlewares/requireFeature';
 import { AuthenticatedRequest } from '../../core/types';
 import { SharedEntriesService } from './shared-entries.service';
 import { acceptSharedEntrySchema, declineSharedEntrySchema, sharedEntryQuerySchema, SharedEntryQueryDto } from './shared-entries.dto';
@@ -23,17 +19,14 @@ const handle = (fn: (req: AuthenticatedRequest) => Promise<unknown>): RequestHan
 // Person-scoped: the recipient decides which workspace will receive a copy.
 router.use(authenticate as RequestHandler);
 // The inbox answers to the platform kill-switch only; accepting a copy INTO a
-// book also needs Shared Entries on in that book's workspace.
+// book runs ensureOrAutoUnlockFeature inside the accept transaction to check
+// platform/override/RBAC guardrails and auto-unlock CASHBOOKS.SHARED_ENTRIES.
 router.use(requireGlobalFeature('CASHBOOKS.SHARED_ENTRIES') as RequestHandler);
-const destinationSharing = requireFeature('CASHBOOKS.SHARED_ENTRIES', {
-    workspaceFrom: workspaceOfBodyCashbook,
-}) as RequestHandler;
 router.get('/', validate(sharedEntryQuerySchema, 'query'), handle(req => service.list(req.user.userId, req.query as unknown as SharedEntryQueryDto)));
 router.get('/count', handle(req => service.count(req.user.userId)));
 router.get('/:id/destinations', validate(uuidParams('id'), 'params'), handle(req => service.destinations(req.params.id as string, req.user.userId)));
 router.get('/:id/options/:cashbookId', validate(uuidParams('id', 'cashbookId'), 'params'), handle(req => service.options(req.params.id as string, req.user.userId, req.params.cashbookId as string)));
 router.post('/:id/accept', validate(uuidParams('id'), 'params'), validate(acceptSharedEntrySchema),
-    destinationSharing,
     idempotency('POST /shared-entries/:id/accept') as RequestHandler,
     handle(req => service.accept(req.params.id as string, req.user.userId, req.body)));
 router.post('/:id/decline', validate(uuidParams('id'), 'params'), validate(declineSharedEntrySchema),

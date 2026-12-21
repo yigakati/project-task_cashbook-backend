@@ -225,15 +225,12 @@ agreementsRouter.get('/stock-requests/:transferId/send-options',
     controller.getSendOptions.bind(controller) as any,
 );
 
-// Shipping draws on the sender's own stock, so the sender's workspace must
-// have stock transfers on: validated first, so the guard reads a checked id
-// (as shared-entry and peer-link accepts do), and before idempotency, so a
-// refusal is never replayed as a cached answer.
+// Shipping runs ensureOrAutoUnlockFeature inside the send transaction so an
+// eligible vendor workspace with INVENTORY or INVENTORY.STOCK_TRANSFERS off
+// can auto-unlock atomically while platform/override/RBAC guardrails still
+// block FORCE_DISABLE, ROLLED_BACK, and unauthorized staff.
 agreementsRouter.post('/stock-requests/:transferId/send',
     validate(respondStockRequestSchema),
-    requireFeature('INVENTORY.STOCK_TRANSFERS', {
-        workspaceFrom: (req) => (req.body as { senderWorkspaceId?: string }).senderWorkspaceId ?? null,
-    }) as any,
     idempotency('POST /agreements/stock-requests/:transferId/send') as any,
     controller.sendStock.bind(controller) as any,
 );
