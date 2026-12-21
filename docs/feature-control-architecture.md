@@ -54,26 +54,31 @@ The following capabilities form the structural spine of InChange and cannot be t
 
 ### 2.2 Toggleable Top-Level Modules & Their Sub-Features
 
-All 11 top-level toggleable modules use `activationMode: 'SELF_SERVE'` (including `TICKETING`, which transitions from admin-grant-only to self-serve for Business workspaces, OFF by default).
+All 13 top-level toggleable modules use `activationMode: 'SELF_SERVE'` (including `TICKETING`, which transitions from admin-grant-only to self-serve for Business workspaces, OFF by default).
+
+**Since Phase 7** (see §2.5):
+- **Three kinds of feature.** `CASHBOOKS` is core. `OBLIGATIONS` and `TARGETS` are **included by default and locked ON** for both workspace types. Every other top-level module is **selectable** and OFF by default, including `INVOICING` and `ACCOUNTING` for business workspaces.
+- **Two promoted modules.** `INVENTORY.ITEM_RENTALS` and `PROJECTS_TASKS.EXPENSE_CLAIMS` are now **top-level modules** (`parentKey: null`). They keep their keys and their hard `requires`.
+- **Seven internal sub-features.** The rows marked *(InChange-managed)* are internal sub-features. They are ON by default wherever eligible, follow their parent, and only InChange platform administration can switch them; a workspace never can.
 
 | # | Feature Key | Parent | Allowed Workspaces | Default: Personal | Default: Business | Hard `requires` | Initial Lifecycle | Wizard Quick Setup (Step 3) |
 | :--- | :--- | :--- | :--- | :---: | :---: | :--- | :--- | :--- |
-| 1 | **`OBLIGATIONS`** | `null` | Personal & Business | **ON** | **ON** | Core | `PUBLISHED` | None |
-| 1a | `OBLIGATIONS.PEER_LINKS` | `OBLIGATIONS` | Personal & Business | **ON** | **ON** | `OBLIGATIONS` | `PUBLISHED` | None |
-| 2 | **`TARGETS`** | `null` | Personal & Business | **ON** | **ON** | Core | `PUBLISHED` | None |
-| 3 | **`INVOICING`** | `null` | Personal & Business | **OFF** | **ON** | **`OBLIGATIONS`** | `PUBLISHED` | **Invoice Branding & Defaults** (Logo, Template, Accent, Terms/Footer) |
-| 3a | `INVOICING.CATALOG` | `INVOICING` | Personal & Business | **ON** *(with parent)* | **ON** *(with parent)* | `INVOICING` | `PUBLISHED` | Optional default Tax rate |
-| 4 | **`ACCOUNTING`** | `null` | Personal & Business | **OFF** | **ON** | Core | `PUBLISHED` | None (COA auto-seeded) |
-| 5 | **`INVENTORY`** | `null` | Personal & Business *(Admin-configurable)* | **OFF** | **OFF** | Core | `PUBLISHED` | **Inventory Preferences** (optional category/unit, toggle Item Rentals) |
-| 5a | `INVENTORY.STOCK_TRANSFERS` | `INVENTORY` | Personal & Business | **ON** *(with parent)* | **ON** *(with parent)* | `INVENTORY` | `PUBLISHED` | None |
-| 5b | `INVENTORY.ITEM_RENTALS` | `INVENTORY` | Personal & Business | **OFF** *(opt-in)* | **OFF** *(opt-in)* | `INVENTORY` | `PUBLISHED` | Optional checkbox inside Inventory setup |
-| 6 | **`HOUSING`** | `null` | Personal & Business *(individual landlords use personal)* | **OFF** | **OFF** | Core *(requires Phase 0 permission split)* | `PUBLISHED` | Optional "Add first property" shortcut |
-| 7 | **`PROJECTS_TASKS`** | `null` | Personal & Business | **OFF** | **OFF** | Core | `PUBLISHED` | Optional task concurrency / Expense Claims toggle |
-| 7a | `PROJECTS_TASKS.EXPENSE_CLAIMS` | `PROJECTS_TASKS` | **Business Only** | N/A | **OFF** *(opt-in)* | **`PROJECTS_TASKS`, `OBLIGATIONS`** | `PUBLISHED` | Optional checkbox inside Projects setup |
+| 1 | **`OBLIGATIONS`** | `null` | Personal & Business | **ON** *(locked)* | **ON** *(locked)* | Core | `PUBLISHED` | None |
+| 1a | `OBLIGATIONS.PEER_LINKS` *(InChange-managed)* | `OBLIGATIONS` | Personal & Business | **ON** | **ON** | `OBLIGATIONS` | `PUBLISHED` | None |
+| 2 | **`TARGETS`** | `null` | Personal & Business | **ON** *(locked)* | **ON** *(locked)* | Core | `PUBLISHED` | None |
+| 3 | **`INVOICING`** | `null` | Personal & Business | **OFF** | **OFF** *(selectable; was ON before 0044)* | **`OBLIGATIONS`** | `PUBLISHED` | **Invoice Branding & Defaults** (Logo, Template, Accent, Terms/Footer) |
+| 3a | `INVOICING.CATALOG` *(InChange-managed)* | `INVOICING` | Personal & Business | **ON** *(with parent)* | **ON** *(with parent)* | `INVOICING` | `PUBLISHED` | None (comes with Invoicing) |
+| 4 | **`ACCOUNTING`** | `null` | Personal & Business | **OFF** | **OFF** *(selectable; was ON before 0044)* | Core | `PUBLISHED` | None (COA auto-seeded) |
+| 5 | **`INVENTORY`** | `null` | Personal & Business *(Admin-configurable)* | **OFF** | **OFF** | Core | `PUBLISHED` | None (set up from Inventory after creation; `Item rentals` is its own module) |
+| 5a | `INVENTORY.STOCK_TRANSFERS` *(InChange-managed)* | `INVENTORY` | Personal & Business | **ON** *(with parent)* | **ON** *(with parent)* | `INVENTORY` | `PUBLISHED` | None |
+| 5b | **`INVENTORY.ITEM_RENTALS`** *(top-level since Phase 7)* | `null` | Personal & Business | **OFF** | **OFF** | **`INVENTORY`** | `PUBLISHED` | None (own module card) |
+| 6 | **`HOUSING`** | `null` | Personal & Business *(individual landlords use personal)* | **OFF** | **OFF** | Core *(requires Phase 0 permission split)* | `PUBLISHED` | None (properties are added from Housing) |
+| 7 | **`PROJECTS_TASKS`** | `null` | Personal & Business | **OFF** | **OFF** | Core | `PUBLISHED` | None (`Expense claims` is its own module) |
+| 7a | **`PROJECTS_TASKS.EXPENSE_CLAIMS`** *(top-level since Phase 7)* | `null` | **Business Only** | N/A | **OFF** | **`PROJECTS_TASKS`, `OBLIGATIONS`** | `PUBLISHED` | None (own module card) |
 | 8 | **`TIME_ATTENDANCE`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | **Attendance Basics** (Workday hours, Timezone, Geofence toggle) |
-| 8a | `TIME_ATTENDANCE.LEAVE_OVERTIME` | `TIME_ATTENDANCE` | **Business Only** | N/A | **ON** *(with parent)* | `TIME_ATTENDANCE` | `PUBLISHED` | None |
+| 8a | `TIME_ATTENDANCE.LEAVE_OVERTIME` *(InChange-managed)* | `TIME_ATTENDANCE` | **Business Only** | N/A | **ON** *(with parent)* | `TIME_ATTENDANCE` | `PUBLISHED` | None |
 | 9 | **`TICKETING`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | **Gate Desk Provision** (optional 1-click Gate Cashbook + Revenue Category) |
-| 9a | `TICKETING.MEMBERSHIPS` | `TICKETING` | **Business Only** | N/A | **ON** *(with parent)* | `TICKETING` | `PUBLISHED` | None |
+| 9a | `TICKETING.MEMBERSHIPS` *(InChange-managed)* | `TICKETING` | **Business Only** | N/A | **ON** *(with parent)* | `TICKETING` | `PUBLISHED` | None |
 | 10 | **`WORKFORCE_HR`** | `null` | **Business Only** | N/A | **OFF** | Core | **`HIDDEN`** *(until backend module merges)* | Optional Issuer Details & Retention basics |
 | 11 | **`DEVELOPER_API`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | None (configured in Developer Portal) |
 
@@ -84,11 +89,22 @@ All 11 top-level toggleable modules use `activationMode: 'SELF_SERVE'` (includin
 **Hard Dependencies (Enforced on Toggle & API):**
 - `INVOICING` → requires `OBLIGATIONS` (issuing an invoice creates a `RECEIVABLE` obligation; voiding cancels it).
 - `PROJECTS_TASKS.EXPENSE_CLAIMS` → requires `PROJECTS_TASKS` AND `OBLIGATIONS` (`OWN_MONEY` claims create a `PAYABLE` obligation).
+- `INVENTORY.ITEM_RENTALS` → requires `INVENTORY` (a top-level dependency since Phase 7, no longer a parent).
 - Every sub-feature `P.S` → requires its parent `P`.
 
 **Dependency Mutation Rules (Workspace Settings & Setup Wizard):**
 - **Turning ON a feature `F` with unmet hard dependencies:** The UI explains the dependency and prompts to enable required parent/dependency features together in one atomic batch `PATCH` (the backend rejects any request whose resulting workspace feature set violates a hard dependency with `400 FEATURE_DEPENDENCY_VIOLATION`, listing missing keys).
-- **Turning OFF a feature `D` that active features depend on (or turning OFF a parent `P` with active sub-features):** The UI clearly lists dependent features that will also be turned off (e.g., *"Turning off Obligations will also turn off Invoicing and Expense Claims. Your existing records will not be deleted."*). Backend accepts either explicit cascade (`cascadeDependents: true`) or returns `400 FEATURE_HAS_ACTIVE_DEPENDENTS` listing blocking dependents.
+- **Turning OFF a feature `D` that active top-level modules depend on.** Examples: `INVOICING` → `OBLIGATIONS`, `INVENTORY.ITEM_RENTALS` → `INVENTORY`, `PROJECTS_TASKS.EXPENSE_CLAIMS` → `PROJECTS_TASKS` + `OBLIGATIONS`.
+  - The UI lists the dependent modules that will also be turned off (e.g., *"Turning off Projects & tasks will also turn off Expense claims. Your existing records will not be deleted."*).
+  - The backend accepts an explicit cascade (`cascadeDependents: true`) or returns `400 FEATURE_HAS_ACTIVE_DEPENDENTS`, listing only top-level dependents.
+- **Turning OFF a parent `P` never touches its sub-features (Phase 7, non-destructive).**
+  - Their saved rows are left exactly as they were; Layer 3 makes them dormant (`PARENT_DISABLED`).
+  - When `P` comes back ON, every sub-feature returns to its prior state. One ON stays ON; one InChange force-disabled stays OFF.
+  - No confirmation is needed for sub-features. The one exception is a `PUBLISHED` sub-feature that InChange `FORCE_ENABLE`d: its parent cannot be switched off (`403 FEATURE_ADMIN_ENABLED`).
+- **A requirement only InChange can restore.**
+  - Example: turning ON `INVOICING` while `OBLIGATIONS` is force-disabled, rolled back or plan-locked.
+  - Answered with `403 FEATURE_DEPENDENCY_UNAVAILABLE`, e.g. *"Invoicing cannot be turned on because Receivables & payables has been turned off for this workspace by InChange."*
+  - It does not say "turn it on in the same change", because the workspace cannot do that.
 
 **Optional Cross-Feature Enhancements (Dynamic Adaptation Without Hard Dependency):**
 - `INVENTORY` + `CASHBOOKS`: Injects item picker into `CashEntryPanel` and `AccountTransactions`. When `INVENTORY` is OFF, entry forms hide inventory linking completely and skip fetching inventory items.
@@ -110,6 +126,46 @@ These 5 surfaces belong to a **user as a recipient across workspaces**, never ti
 | **Shared Entries Inbox** | `/shared-entries` (`SharedEntriesButton`) | Visible if `CASHBOOKS.SHARED_ENTRIES` is enabled in active workspace **OR** `portals.pendingSharedEntries > 0` | Hidden & blocked for regular users if `CASHBOOKS.SHARED_ENTRIES` is `ROLLED_BACK`/`HIDDEN` |
 | **Incoming Peer Loans** | `/obligations` (Peer Links tab) | Visible if `OBLIGATIONS.PEER_LINKS` enabled **OR** `portals.pendingPeerLinks > 0` | Hidden & blocked if `OBLIGATIONS.PEER_LINKS` is `ROLLED_BACK`/`HIDDEN` |
 | **Incoming Stock / Rental Agreements** | `/inventory` (Requests) / `/rentals` (Pending) / `/my-tenancies` (Borrowed items) | Visible if `portals.pendingStockRequests > 0` or `portals.activeOrPendingBorrowedRentals > 0` | Respects global lifecycle of `INVENTORY.STOCK_TRANSFERS` / `INVENTORY.ITEM_RENTALS` |
+
+---
+
+### 2.5 Default-Locked Modules, InChange-Managed Sub-Features & Unique Business Names (Phase 7)
+
+**Default = locked ON.** A top-level feature is locked ON for a workspace when all of these hold:
+- it is `PUBLISHED`;
+- it is not `CORE_LOCKED`;
+- its platform default for the workspace's type is `true`.
+
+How it behaves:
+- It resolves `enabled: true, canToggle: false, defaultLocked: true` whatever the workspace saved.
+- The plan gate still applies first (`PLAN_REQUIRED`), and a per-workspace `FORCE_DISABLE` still wins (`ADMIN_FORCE_DISABLED`).
+- Today this covers `OBLIGATIONS` and `TARGETS` for both types.
+- The lock is a **live rule, not a written row**:
+  - flipping a platform default ON in `/platform` locks the module on in every workspace of that type at once;
+  - flipping it OFF unlocks it, and each workspace's own saved toggle applies again.
+- Switching a locked module off is refused with `403 FEATURE_DEFAULT_LOCKED`, superadmins included: *"Receivables & payables is included by default for business workspaces and cannot be turned off."*
+- Switching off something a locked module requires is refused the same way.
+- Settings shows locked modules under **"Included with your workspace"** with an **Included** badge.
+- The wizard includes them automatically and shows no checkbox for them.
+
+**InChange-managed sub-features.** The 7 sub-features are `CASHBOOKS.SHARED_ENTRIES`, `CASHBOOKS.RECEIPTS`, `OBLIGATIONS.PEER_LINKS`, `INVOICING.CATALOG`, `INVENTORY.STOCK_TRANSFERS`, `TIME_ATTENDANCE.LEAVE_OVERTIME` and `TICKETING.MEMBERSHIPS`.
+- They resolve with `canToggle: false` for everyone.
+- `PATCH /workspaces/:id/features` refuses them with `403 SUB_FEATURE_ADMIN_ONLY` (*"Sub-features are managed by InChange platform administration."*), superadmins included.
+- InChange controls them with:
+  - global lifecycle and defaults (`PATCH /platform/features/:key`);
+  - per-workspace overrides (`PATCH /platform/workspaces/:id/features`: `FORCE_ENABLE` / `FORCE_DISABLE`).
+- Settings and the wizard show no sub-feature switches, only a read-only *"Includes: …"* line. `/platform` keeps the full hierarchy.
+- Auto-unlock (§6.3) may still turn on a sub-feature saved OFF. It respects the same hard guardrails (`FORCE_DISABLE`, `ROLLED_BACK`, `HIDDEN`, …), which are how InChange keeps one off.
+
+**Unique business names.**
+- An owner's **active** business workspaces have distinct names. Names are compared trimmed, with whitespace collapsed (`"  Acme   Ltd "` → `"Acme Ltd"`), ignoring case.
+- Enforced by the partial expression index `workspaces_owner_business_name_active_key` (migration 0044). Create and rename check first, so the common case is a clean answer: `409 DUPLICATE_WORKSPACE_NAME` *"You already have a business workspace named "Acme Ltd"."*
+- A unique-violation from two racing requests maps to the same 409.
+- Not covered:
+  - a deleted workspace frees its name;
+  - another account may use the same name;
+  - personal workspaces.
+- There is no ownership-transfer or reactivation path today. If one is added, it must run the same check for the receiving owner.
 
 ---
 
@@ -234,6 +290,8 @@ export type FeatureBlockReason =
   | 'ADMIN_GRANT_REQUIRED'
   | 'PLAN_REQUIRED'
   | 'PARENT_DISABLED'
+  /** A hard dependency that is not a parent is inactive (Layer 3b). */
+  | 'DEPENDENCY_DISABLED'
   | 'WORKSPACE_DISABLED';
 
 export interface ResolvedFeature {
@@ -245,12 +303,20 @@ export interface ResolvedFeature {
   workspaceEnabled: boolean;
   /** Current global platform lifecycle for transparency & admin badges. */
   lifecycle: FeatureLifecycle;
-  /** Whether an Owner/Admin (or Superadmin in preview) can toggle this in Settings/Wizard. */
+  /** Whether an Owner/Admin (or Superadmin in preview) can toggle this in Settings/Wizard.
+   *  Always false for a sub-feature (InChange-managed) and for a default-locked module. */
   canToggle: boolean;
+  /** Included by default for this workspace type and locked ON (§2.5). */
+  defaultLocked: boolean;
   /** True when the feature should appear in Settings/Wizard (even if coming soon or admin preview). */
   visibleInSettings: boolean;
   /** True ONLY when caller is a superadmin using a non-PUBLISHED feature they opted into. */
   isAdminPreview: boolean;
+  /** For a feature that is live only because a parent or dependency is in a
+   *  superadmin preview: the nearest such key (e.g. INVOICING while a
+   *  superadmin previews a rolled-back OBLIGATIONS). Drives the Admin Preview
+   *  banner on dependent pages; null otherwise. */
+  previewVia: FeatureKeyId | null;
   /** True if caller is a superadmin viewing an unpublished feature they may opt into. */
   adminPreviewAvailable: boolean;
   /** Effective admin override on this workspace (exposed to superadmins & in reason). */
@@ -278,6 +344,14 @@ Given `(workspace, platformFeature, workspaceConfig, ownerPlan, actor)`:
 3. **Parent Cascade Check (If `pf.parentKey !== null`):**
    - Evaluate parent `P` first (with the same `actor`).
    - Note: Even if parent is currently disabled in the workspace, Settings still computes `visibleInSettings` based on platform rules so users know what sub-features exist once parent is enabled — but **`enabled` is forced to `false`** (`reason: 'PARENT_DISABLED'`) whenever `resolvedParent.enabled === false`.
+   - A sub-feature's own saved row is never rewritten by its parent turning off (§2.3), so the parent coming back restores it.
+   - A sub-feature always resolves `canToggle: false` (InChange-managed, §2.5).
+
+3b. **Hard-Dependency Cascade (`DEPENDENCY_DISABLED`):**
+   - For each key in `requires` that is not the parent (e.g. `INVOICING` → `OBLIGATIONS`, `INVENTORY.ITEM_RENTALS` → `INVENTORY`, `PROJECTS_TASKS.EXPENSE_CLAIMS` → `OBLIGATIONS`): if the resolved requirement is not `enabled` for this caller, the feature is `enabled: false, reason: 'DEPENDENCY_DISABLED'`.
+   - `canToggle` and `visibleInSettings` come from the feature's own layers, so a workspace can still turn on both in one change.
+   - The root cause is reported by `featureBlockedError`, which walks parents and requirements. A 403 on `/invoices` while `OBLIGATIONS` is force-disabled says *"Invoicing cannot be used because Receivables & payables has been turned off for this workspace by InChange."*
+   - The cascade follows the same actor. A superadmin previewing a rolled-back `OBLIGATIONS` sees `INVOICING` live, with `previewVia: 'OBLIGATIONS'`. Regular users get `DEPENDENCY_DISABLED`.
 
 4. **Platform Admin Per-Workspace `FORCE_DISABLE` Check:**
    - If `wsConfig.adminOverride === 'FORCE_DISABLE'`:
@@ -291,6 +365,8 @@ Given `(workspace, platformFeature, workspaceConfig, ownerPlan, actor)`:
        - Superadmin: sees it as `adminPreviewAvailable: true, canToggle: true` (or can grant via `/platform`).
      - Else check Plan Layer (when `config.PLAN_LIMITS_ENFORCED === true` and `wsConfig.adminOverride !== 'FORCE_ENABLE'`):
        - If `!planMeetsMinimum(ownerPlan, pf.minPlan)`: `{ enabled: false, canToggle: false, visibleInSettings: true, reason: 'PLAN_REQUIRED' }`.
+     - Else, if the feature is default-locked (top-level, not `CORE_LOCKED`, `defaultFor(workspace.type) === true`; §2.5):
+       - `{ enabled: true, canToggle: false, defaultLocked: true, visibleInSettings: true }` regardless of the saved toggle.
      - Else:
        - `effective = wsConfig.enabled || wsConfig.adminOverride === 'FORCE_ENABLE'`.
        - `{ enabled: effective && parentEnabled, canToggle: wsConfig.adminOverride !== 'FORCE_ENABLE', visibleInSettings: true, isAdminPreview: false, reason: effective ? undefined : 'WORKSPACE_DISABLED' }`.
@@ -328,6 +404,9 @@ Given `(workspace, platformFeature, workspaceConfig, ownerPlan, actor)`:
 6. **Background Scheduler Evaluation (`actor = SYSTEM`):**
    - Schedulers evaluate with `isSuperAdmin = false`.
    - Therefore, any `ROLLED_BACK`, `HIDDEN`, `COMING_SOON`, or workspace-disabled feature is skipped automatically by background jobs (`attendanceScheduler`, `housingScheduler`, `targetsScheduler`, `deadlineScheduler`), preventing runaway batch work during incidents while still allowing interactive Superadmin testing via HTTP APIs!
+   - `enabledWorkspaceIds(key, ids)` reads the rows for `key` **and its whole dependency chain** (parents and hard dependencies), so a job is also skipped through Layer 3/3b.
+     - Today's jobs gate on `TIME_ATTENDANCE`, `HOUSING`, `PROJECTS_TASKS` and `TARGETS`, none of which has requirements. A job added later for a feature that does (e.g. `INVOICING`) is skipped automatically whenever what it needs (`OBLIGATIONS`) is off or rolled back.
+   - Person-scoped portals (§2.4) apply the same chain to global withdrawals. Borrowed item rentals close when `INVENTORY` is rolled back, even though `INVENTORY.ITEM_RENTALS` is no longer its child.
 
 ### 4.3 Multi-Member Workspace Safety for Superadmin Testing
 
@@ -394,10 +473,13 @@ Suppose a Superadmin enables an unpublished (`HIDDEN` or `ROLLED_BACK`) feature 
     ```
   - Server validation:
     - Rejects `CORE_LOCKED` toggles (`400 FEATURE_CORE_LOCKED`).
+    - Rejects any sub-feature change, on or off, superadmins included (`403 SUB_FEATURE_ADMIN_ONLY`, §2.5).
+    - Rejects switching off a default-locked module, or anything one requires (`403 FEATURE_DEFAULT_LOCKED`).
+    - Rejects turning on a module whose missing requirement only InChange can restore (`403 FEATURE_DEPENDENCY_UNAVAILABLE`, naming the dependency and its reason).
     - Rejects workspace-type ineligible keys (`400 PERSONAL_WORKSPACE_UNSUPPORTED`).
     - Rejects `FORCE_DISABLE` overrides (`403 FEATURE_ADMIN_DISABLED`).
     - Rejects non-`PUBLISHED` keys unless caller is `isSuperAdmin` (or `BETA` with `FORCE_ENABLE`).
-    - Validates final state has no unmet hard dependencies and no enabled child with disabled parent (auto-cascades disable when `cascadeDependents: true`).
+    - Validates final state has no unmet hard dependencies (auto-cascades disable of top-level dependents when `cascadeDependents: true`). A parent turning off leaves its sub-features' rows untouched (§2.3).
     - Writes `AuditLog` (`WORKSPACE_FEATURE_ENABLED` / `WORKSPACE_FEATURE_DISABLED`) and returns updated `resolvedFeatures`.
 
 ### 5.3 Business Workspace Creation Endpoint (Unified Wizard)
@@ -419,10 +501,7 @@ Suppose a Superadmin enables an unpublished (`HIDDEN` or `ROLLED_BACK`) feature 
         "addressLine1": "Kampala Road"
       },
       "selectedFeatures": [
-        "OBLIGATIONS",
-        "OBLIGATIONS.PEER_LINKS",
         "INVOICING",
-        "INVOICING.CATALOG",
         "INVENTORY",
         "TICKETING"
       ],
@@ -434,6 +513,12 @@ Suppose a Superadmin enables an unpublished (`HIDDEN` or `ROLLED_BACK`) feature 
       }
     }
     ```
+  - `name` is normalized (trimmed, whitespace collapsed) and must be unused among the caller's active business workspaces (`409 DUPLICATE_WORKSPACE_NAME`, §2.5). `PATCH /workspaces/:id` applies the same rule to a rename, scoped to the workspace's owner.
+  - `selectedFeatures` lists **top-level modules** (Phase 7):
+    - Default-locked modules (`OBLIGATIONS`, `TARGETS`) are always included, whether named or not.
+    - Every eligible sub-feature is saved from its platform default (ON) whether its parent was selected or not. Under an unselected parent it rests dormant until the parent is turned on.
+    - Sub-features named by older clients are accepted and ignored.
+    - The catalog returns `defaultLocked` and `subFeature` per item; a sub-feature is never `selectable`.
   - Executes atomically in one `prisma.$transaction`: creates Workspace → Member (`OWNER`) → Profile → Accounting/Wallets/Default Cashbook → `WorkspaceFeature` rows (validated against dependencies, platform lifecycle, and superadmin preview rules) → conditional `quickSetup` rows (strictly ignoring or rejecting `quickSetup.invoicing` if `INVOICING` wasn't selected, etc.!). Returns workspace with `resolvedFeatures` populated.
 
 ### 5.4 Platform Superadmin Endpoints (`/api/v1/platform/features`)
@@ -466,6 +551,15 @@ Protected by `authenticate` + `requireSuperAdmin()`:
     ```
 - **Hidden / unpublished feature accessed directly by a non-superadmin (`PLATFORM_HIDDEN`, `PLATFORM_BETA_RESTRICTED`, `ADMIN_GRANT_REQUIRED`):**
   - HTTP **`404 Not Found`** (prevents probing unreleased features).
+- **Feature management refusals (Phase 7):**
+
+  | Status | Code | When |
+  | :--- | :--- | :--- |
+  | 403 | `SUB_FEATURE_ADMIN_ONLY` | Any workspace switch of a sub-feature. |
+  | 403 | `FEATURE_DEFAULT_LOCKED` | Switching off a default-locked module, or what it requires. |
+  | 403 | `FEATURE_DEPENDENCY_UNAVAILABLE` | Turning on a module whose requirement is force-disabled, rolled back, hidden, plan-locked, or otherwise platform-blocked. `details: { feature, dependency, reason, missing }`. |
+  | 400 | `FEATURE_DEPENDENCY_VIOLATION` | The requirement is merely off and can be turned on in the same change. |
+  | 409 | `DUPLICATE_WORKSPACE_NAME` | Creating or renaming a business workspace to a name its owner already uses. `details: { name }`. |
 - **Ticketing `/access` exception preserved:** `GET /api/v1/workspaces/:workspaceId/ticketing/access` keeps `{ reportDisabled: true }` returning `200 { enabled: false, capabilities: [] }` so the header check stays clean and network-quiet.
 
 ---
@@ -474,30 +568,41 @@ Protected by `authenticate` + `requireSuperAdmin()`:
 
 ### 6.1 Personal Account Flow
 1. On signup (`AuthService.register` / OAuth), Personal workspace seeds `WorkspaceFeature` rows from `PlatformFeature` where `allowPersonal === true`:
-   - ON by default: `CASHBOOKS` (Core), `CASHBOOKS.SHARED_ENTRIES`, `CASHBOOKS.RECEIPTS`, `OBLIGATIONS`, `OBLIGATIONS.PEER_LINKS`, `TARGETS`.
-   - OFF by default (opt-in): `INVOICING` (+ `INVOICING.CATALOG`), `ACCOUNTING`, `HOUSING`, `PROJECTS_TASKS`, and `INVENTORY` (+ sub-features) if `allowPersonal` is on.
+   - ON by default: `CASHBOOKS` (Core), `CASHBOOKS.SHARED_ENTRIES`, `CASHBOOKS.RECEIPTS`, `OBLIGATIONS` *(locked)*, `OBLIGATIONS.PEER_LINKS`, `TARGETS` *(locked)*.
+   - OFF by default (opt-in): `INVOICING`, `ACCOUNTING`, `INVENTORY`, `INVENTORY.ITEM_RENTALS`, `HOUSING` and `PROJECTS_TASKS`, wherever `allowPersonal` is on.
+   - Their sub-features (`INVOICING.CATALOG`, `INVENTORY.STOCK_TRANSFERS`) are saved ON and stay dormant until the parent is turned on.
 2. Under **Workspace Settings → Features & Modules** (`/settings?section=features`):
-   - **Core Included card (`Cashbooks & Wallets`)**: Shows *"Always included"* badge + collapsed *"Customize capabilities ▸"* drawer for toggling `Shared Entries` and `Payment Receipts`.
-   - **Module Toggle Cards**: Clean grouped cards (*Finance & Sales*, *Operations*, *Property*). Turning ON a module with sub-features reveals its compact *"Customize capabilities ▸"* accordion right inside the card.
+   - **"Included with your workspace"**: `Cashbooks & Wallets` (core) and every default-locked module (`Receivables & payables`, `Targets`), each with an **Included** badge and no switch. *(Phase 7: the *"Customize capabilities ▸"* accordion was removed.)*
+   - **Module Toggle Cards**: Clean grouped cards (*Finance & Sales*, *Operations*, *Property*) for the selectable modules, including `Item rentals` and `Expense claims` as modules of their own. A module with sub-features shows a read-only *"Includes: …"* line; sub-features have no switch (§2.5).
    - **Superadmin View**: If `profile.isSuperAdmin === true`, unpublished/rolled-back/coming-soon features appear in the same list with an amber pill (**`Unpublished · Admin Preview`** / **`Rolled Back · Admin Preview`** / **`Coming Soon · Admin Preview`**) and a normal opt-in toggle switch.
 
 ### 6.2 Unified 3-Step Business Workspace Setup Wizard
 Replaces the 3 duplicated modals in `AppSidebar.tsx`, `AppHeader.tsx`, and `CashbooksPage.tsx` with one shared component (`src/components/workspaces/CreateBusinessWizard.tsx`):
 
 - **Step 1 — Business Details:** Business Name, Base Currency, Timezone, optional Logo & Contact Phone/Address.
+  - The name is checked inline against the user's own business workspaces (same normalization, ignoring case).
+  - A server `409 DUPLICATE_WORKSPACE_NAME` is shown on the name field without closing the wizard, which returns to Step 1.
 - **Step 2 — Choose Features for Your Business:**
-  - Optional 1-click starter presets (*General Business*, *Retail / Shop*, *Services / Agency*, *Property / Landlord*, *Venue / Events*) that simply toggle checkboxes below (user can customize freely).
+  - Optional 1-click starter presets (*General Business*, *Retail / Shop*, *Services / Agency*, *Property / Landlord*, *Venue / Events*):
+    - Each starts from the clean defaults, then ticks its optional modules (e.g. *General Business* ticks Invoicing and Accounting).
+    - The user can customize freely afterwards.
+  - Default-locked modules are shown under *"Included with your workspace"*, not as checkboxes.
   - Pre-checked defaults loaded from `GET /api/v1/features/setup-catalog?workspaceType=BUSINESS`.
   - Self-serve optional modules including **Ticketing** (unchecked by default), **Inventory**, **Housing**, **Projects & Tasks**, **Time & Attendance**, **Developer API**.
-  - Live dependency feedback (checking `Invoicing` locks/checks `Obligations`; unchecking `Obligations` prompts to uncheck `Invoicing` & `Expense Claims`).
-  - Expandable sub-feature checkboxes on each checked parent card (collapsed by default for simplicity; e.g., inside `Inventory`, user can tick *Item Rentals*).
+  - Live dependency feedback:
+    - Ticking a module also ticks the selectable modules it requires (ticking `Item rentals` ticks `Inventory`; ticking `Expense claims` ticks `Projects & tasks`).
+    - Unticking a requirement unticks the modules that need it, with a notice (unticking `Inventory` unticks `Item rentals`).
+    - `Receivables & payables` is default-locked, so it is included rather than ticked and never unticked here. The cascade reaches it only if InChange turns its default off; unticking it would then untick `Invoicing` and `Expense claims`.
+  - *(Phase 7)* There are no sub-feature checkboxes:
+    - a checked module shows a read-only *"Includes: …"* line, and its sub-features come with it;
+    - `Item rentals` and `Expense claims` are module cards of their own, which need Inventory / Projects & tasks.
   - **Superadmin Preview:** Unpublished modules appear with clear **`Admin Preview`** pills if the creator is a superadmin; regular users only see `PUBLISHED` (and `COMING_SOON` non-interactive cards on Web/Android; hidden on iOS).
 - **Step 3 — Conditional Quick Setup (Dynamic):**
   - Renders **only** the setup cards matching features selected in Step 2 (if none apply, Step 3 is skipped automatically and Step 2's CTA becomes *"Create Business"*):
     - `INVOICING` selected → **Invoice Customization** (Logo preview/upload, Template selector, Accent color, Default Terms/Footer). *Never shown if `INVOICING` is unselected!*
     - `TICKETING` selected → **Ticket Desk Quick Provision** (Toggle *"Create a dedicated 'Gate Sales' cashbook & revenue category now"* or configure later).
-    - `INVENTORY` selected → **Inventory Basics** (Optional *"Enable Item Rentals"* switch & first item category).
     - `TIME_ATTENDANCE` selected → **Attendance Basics** (Workday start/end & geofence toggle).
+  - Other modules (`INVENTORY`, `HOUSING`, `PROJECTS_TASKS`, …) have no Step 3 card; they are set up from their own pages after creation. `Item rentals` and `Expense claims` are chosen as modules of their own in Step 2.
   - Always includes a *"Skip quick setup & finish"* button. Every setting remains editable later in Workspace Settings.
 
 ### 6.3 Auto-Unlocking Matrix (Invites & Cross-Account Actions)
@@ -638,9 +743,28 @@ Steps:
      - Otherwise → upsert `enabled: defaultForWorkspaceType, source: 'DEFAULT'`.
 3. Re-run `ReviewAccountDemoSeeder` check so Apple & Google Play review workspaces have every demonstrated feature explicitly enabled.
 
+**Migration `0044_feature_refinements_and_unique_business_name` (Phase 7):**
+1. `platform_features`:
+   - `parent_key = NULL` for `INVENTORY.ITEM_RENTALS` and `PROJECTS_TASKS.EXPENSE_CLAIMS`;
+   - `default_business = false` for `INVOICING` and `ACCOUNTING`;
+   - `default_personal/business = allow_personal/business` for the 7 sub-features.
+
+   Other defaults are left alone, so a choice a platform admin made on purpose survives.
+2. `workspace_features`:
+   - A sub-feature saved **OFF** returns to **ON**: unticked in the old wizard, switched off in Settings, or rewritten when its parent went off. Otherwise it would be stuck off, with no owner able to change it now.
+   - Admin overrides are untouched; `FORCE_DISABLE` still keeps one off.
+   - A superadmin's own `ADMIN_PREVIEW_TOGGLE` choice is left as it was.
+   - Workspaces keep their saved `INVOICING` / `ACCOUNTING` rows.
+3. **Duplicate business names.** Duplicates among an owner's active business workspaces are renamed first, so the index can never fail on existing data:
+   - the oldest keeps its name;
+   - later ones become `"Name (2)"`, `"Name (3)"` … in `created_at` order, skipping suffixes already taken;
+   - each rename writes an `audit_logs` row (`WORKSPACE_UPDATED`, `reason: DUPLICATE_BUSINESS_NAME_MIGRATION`, `previousName`).
+
+   Then `CREATE UNIQUE INDEX IF NOT EXISTS workspaces_owner_business_name_active_key`.
+
 ---
 
-## 9. Phased Implementation Plan (Phases 0–6)
+## 9. Phased Implementation Plan (Phases 0–7)
 
 Each phase is independently testable, reviewable, and deployable without breaking production.
 
@@ -797,3 +921,36 @@ Each phase is independently testable, reviewable, and deployable without breakin
 - [ ] Accepting a Housing tenancy invite surfaces `/my-tenancies` for the tenant while keeping Landlord `/housing` OFF on their personal account.
 - [ ] Auto-unlock strictly refuses to activate a `ROLLED_BACK`, `FORCE_DISABLE`, or `BUSINESS`-only feature on a `PERSONAL` workspace.
 - [ ] Both repositories pass full typecheck, build, unit/integration test suites, `pnpm verify:ios`, and `LedgerIntegrityService` verification with zero findings.
+
+---
+
+### Phase 7 — Feature Refinements, Default-Locked Modules & Unique Business Names
+**Repositories:** Backend (`project-task_cashbook-backend`) + Frontend (`INCHANGE_CLIENT`)
+**Goal:** Simplify what workspace owners choose, make default modules dependable, keep InChange in control of internal capabilities, and give every business a distinct name.
+
+**Deliverables:**
+1. **Promote two modules.** `INVENTORY.ITEM_RENTALS` and `PROJECTS_TASKS.EXPENSE_CLAIMS` become top-level (`parentKey: null`, same keys and `requires`).
+2. **InChange-managed sub-features** (§2.5):
+   - the 7 sub-features resolve `canToggle: false`;
+   - `PATCH /features` refuses them with `403 SUB_FEATURE_ADMIN_ONLY`;
+   - the wizard takes top-level `selectedFeatures` and saves sub-features from their defaults;
+   - sub-feature switches are removed from Settings and the wizard; `/platform` keeps the hierarchy.
+3. **Non-destructive parent OFF → ON** (§2.3): a parent turning off never rewrites its sub-features. Top-level dependents still need `cascadeDependents: true`.
+4. **Default-locked modules** (§2.5):
+   - `OBLIGATIONS` and `TARGETS` are locked ON (`defaultLocked`, `403 FEATURE_DEFAULT_LOCKED`);
+   - `INVOICING` and `ACCOUNTING` become selectable for business workspaces;
+   - the platform default is a live switch.
+5. **Unique business names per owner** (§2.5, migration 0044, `409 DUPLICATE_WORKSPACE_NAME`), with an inline check in the wizard and the rename form.
+6. **Admin Preview on dependent pages.** `previewVia` lets the banner explain e.g. *"Admin Preview: Invoicing relies on Receivables & payables, which is currently Rolled Back for regular users."*
+7. **Clearer messages and notices:**
+   - `403 FEATURE_DEPENDENCY_UNAVAILABLE` when a requirement is platform-blocked;
+   - a status notice is cleared on any lifecycle change unless a new one is sent;
+   - label lists are joined with `"; "`, because labels contain commas.
+
+**Reviewer Acceptance Criteria:**
+- [ ] A sub-feature ON and another force-disabled survive their parent going OFF → ON exactly; both are `PARENT_DISABLED` with 403s while the parent is off.
+- [ ] Switching any sub-feature from a workspace is refused with 403, superadmins included; `/platform` overrides still work.
+- [ ] `OBLIGATIONS` / `TARGETS` cannot be switched off. Flipping a platform default locks or unlocks a module live.
+- [ ] A duplicate business name (any case or spacing) is refused with 409 on create and rename. A deleted workspace's name and another user's name are accepted.
+- [ ] Upgrading a database from 0043 with duplicate names applies 0044 cleanly.
+- [ ] Both repositories pass typecheck, build, unit and integration suites, `pnpm verify:ios`, and `LedgerIntegrityService` with zero findings.
