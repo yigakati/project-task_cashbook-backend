@@ -7,7 +7,7 @@ import {
     isPlatformSettingEnabled,
     PLATFORM_SETTINGS,
 } from '../platform/platform-settings.service';
-import { FeatureResolverService } from '../../core/features/feature-resolver.service';
+import { FeatureResolverService, withdrawalChain } from '../../core/features/feature-resolver.service';
 import {
     type FeatureKeyId,
     type FeatureLifecycleId,
@@ -102,10 +102,11 @@ export class UsersService {
             [keyof UserPortals, FeatureKeyId]
         >) {
             // The portal is as withdrawn as the most withdrawn of the feature
-            // and its ancestors: a BETA child under a ROLLED_BACK parent is
-            // rolled back.
+            // and what it depends on: a BETA child under a ROLLED_BACK parent
+            // is rolled back, and so is Item rentals under a rolled-back
+            // Inventory.
             let strongest: FeatureLifecycleId = 'PUBLISHED';
-            for (let key: FeatureKeyId | null = feature; key; key = getFeatureDefinition(key).parentKey) {
+            for (const key of withdrawalChain(feature)) {
                 const lifecycle = platform.get(key)?.lifecycle ?? getFeatureDefinition(key).initialLifecycle;
                 if (WITHDRAWAL_RANK[lifecycle] > WITHDRAWAL_RANK[strongest]) strongest = lifecycle;
             }

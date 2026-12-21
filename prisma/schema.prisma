@@ -211,6 +211,11 @@ model LoginHistory {
 
 // ─── Workspace ─────────────────────────────────────────
 
+/// An owner's ACTIVE business workspaces have distinct names, compared
+/// trimmed, whitespace-collapsed and case-insensitively (migration 0044,
+/// partial expression index `workspaces_owner_business_name_active_key`,
+/// which Prisma cannot express). Deleted workspaces and personal ones are
+/// not covered.
 model Workspace {
   id                      String                 @id @default(uuid()) @db.Uuid
   name                    String

@@ -49,6 +49,12 @@ export type FeatureGroup =
 
 export interface FeatureDefinition {
     key: FeatureKeyId;
+    /**
+     * Set only for an internal sub-feature: one InChange manages (platform
+     * lifecycle, defaults and per-workspace overrides), never the workspace.
+     * A dotted key does not make a sub-feature — `INVENTORY.ITEM_RENTALS` and
+     * `PROJECTS_TASKS.EXPENSE_CLAIMS` are top-level modules with stable keys.
+     */
     parentKey: FeatureKeyId | null;
     group: FeatureGroup;
     label: string;
@@ -58,7 +64,12 @@ export interface FeatureDefinition {
     initialLifecycle: FeatureLifecycleId;
     allowPersonal: boolean;
     allowBusiness: boolean;
-    /** Saved default for a new workspace. A sub-feature's default only takes effect with its parent. */
+    /**
+     * Default for a workspace type. On a PUBLISHED top-level module a true
+     * default is live and locks the module ON for that type (docs §4.2,
+     * "Default = locked ON"); on a sub-feature it is the saved state a new
+     * workspace starts with, active only while the parent is.
+     */
     defaultPersonal: boolean;
     defaultBusiness: boolean;
     /** Hard dependencies, parent included: none of these may be off while this is on. */
@@ -175,7 +186,7 @@ export const FEATURE_CATALOG: readonly FeatureDefinition[] = [
         allowPersonal: true,
         allowBusiness: true,
         defaultPersonal: false,
-        defaultBusiness: true,
+        defaultBusiness: false,
         requires: ['OBLIGATIONS'],
         hasQuickSetup: true,
     }),
@@ -206,7 +217,7 @@ export const FEATURE_CATALOG: readonly FeatureDefinition[] = [
         allowPersonal: true,
         allowBusiness: true,
         defaultPersonal: false,
-        defaultBusiness: true,
+        defaultBusiness: false,
         requires: [],
         hasQuickSetup: false,
     }),
@@ -242,7 +253,9 @@ export const FEATURE_CATALOG: readonly FeatureDefinition[] = [
     }),
     def({
         key: 'INVENTORY.ITEM_RENTALS',
-        parentKey: 'INVENTORY',
+        // A top-level module of its own (the dotted key is kept so saved rows
+        // and API clients never change); it still needs Inventory.
+        parentKey: null,
         group: 'OPERATIONS',
         label: 'Item rentals',
         description: 'Rent out stock items, with rental invoices, agreements and returns.',
@@ -287,7 +300,9 @@ export const FEATURE_CATALOG: readonly FeatureDefinition[] = [
     }),
     def({
         key: 'PROJECTS_TASKS.EXPENSE_CLAIMS',
-        parentKey: 'PROJECTS_TASKS',
+        // A top-level module of its own (stable key); it still needs Projects
+        // & tasks and Receivables & payables.
+        parentKey: null,
         group: 'OPERATIONS',
         label: 'Expense claims',
         description: 'Staff claim task expenses; approval posts to a cashbook or opens a payable.',
@@ -404,6 +419,11 @@ export function getFeatureDefinition(key: FeatureKeyId): FeatureDefinition {
     const found = BY_KEY.get(key);
     if (!found) throw new Error(`Unknown feature key: ${key}`);
     return found;
+}
+
+/** Whether a feature is an internal sub-feature (managed by InChange only). */
+export function isSubFeature(key: FeatureKeyId): boolean {
+    return getFeatureDefinition(key).parentKey !== null;
 }
 
 /** Direct sub-features of a feature. */

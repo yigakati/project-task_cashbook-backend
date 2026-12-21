@@ -8,6 +8,14 @@
  * Both answer with the rows to write, or throw a DetailedAppError carrying
  * the documented code. Neither ever touches `adminOverride`: overrides belong
  * to platform admins alone.
+ *
+ * Three rules shape every plan:
+ *   - workspaces switch top-level modules only; sub-features are InChange's
+ *     (platform lifecycle, defaults and overrides) — 403 SUB_FEATURE_ADMIN_ONLY;
+ *   - a module included by default for the workspace type is locked ON —
+ *     403 FEATURE_DEFAULT_LOCKED;
+ *   - turning a parent off never rewrites its sub-features: they go dormant
+ *     (PARENT_DISABLED) and come back exactly as they were with the parent.
  */
 import { StatusCodes } from 'http-status-codes';
 import { DetailedAppError } from '../errors/AppError';
@@ -19,14 +27,18 @@ import {
     getFeatureDefinition,
     getTransitiveDependencies,
     isEligibleForWorkspaceType,
+    isSubFeature,
     isValidFeatureKey,
 } from './feature-catalog';
 import {
+    type FeatureBlockReason,
     type PlatformFeatureConfig,
     type ResolvedFeatureMap,
     type WorkspaceFeatureConfig,
     type WorkspaceFeatureSourceId,
     catalogPlatformConfig,
+    featureBlockPhrase,
+    isDefaultLocked,
 } from './feature-resolution';
 
 export interface FeatureChange {
@@ -166,9 +178,13 @@ function onState(
         // pilot runs on the saved toggle (the workspace may opt out), and in
         // any other lifecycle the override is inert.
         const forcedOn = override === 'FORCE_ENABLE' && pf.lifecycle === 'PUBLISHED';
+        // A module included by default for the type is on whatever is saved.
+        const lockedOn = isDefaultLocked(d, pf, ctx.workspaceType);
         on.set(
             d.key,
-            override === 'FORCE_DISABLE' ? false : forcedOn ? true : saved.get(d.key) ?? false,
+            override === 'FORCE_DISABLE'
+                ? false
+                : forcedOn || lockedOn ? true : saved.get(d.key) ?? false,
         );
     }
     return on;
@@ -203,6 +219,40 @@ export function activeFeatures(on: ReadonlyMap<FeatureKeyId, boolean>): Set<Feat
         }
     }
     return active;
+}
+
+const workspaceTypeLabel = (type: WorkspaceTypeId) => (type === 'PERSONAL' ? 'personal' : 'business');
+
+/** A module the workspace cannot switch off because it is included by default. */
+function defaultLocksOn(ctx: Pick<FeatureToggleContext, 'resolved'>, key: FeatureKeyId): boolean {
+    return ctx.resolved[key]?.defaultLocked === true;
+}
+
+/** Blocks that only InChange (or a plan change) can lift, never the workspace. */
+const PLATFORM_ONLY_BLOCKS: ReadonlySet<FeatureBlockReason> = new Set<FeatureBlockReason>([
+    'ADMIN_FORCE_DISABLED',
+    'PLATFORM_ROLLED_BACK',
+    'PLATFORM_HIDDEN',
+    'PLATFORM_COMING_SOON',
+    'PLATFORM_BETA_RESTRICTED',
+    'ADMIN_GRANT_REQUIRED',
+    'PLAN_REQUIRED',
+    'WORKSPACE_TYPE_UNSUPPORTED',
+]);
+
+/**
+ * A missing requirement the workspace cannot switch on itself, with why: the
+ * feature, or the first of its own requirements, is blocked by InChange.
+ */
+function unavailableRequirement(
+    ctx: Pick<FeatureToggleContext, 'resolved'>,
+    missing: readonly FeatureKeyId[],
+): { key: FeatureKeyId; reason: FeatureBlockReason } | null {
+    for (const dep of missing) {
+        const reason = ctx.resolved[dep]?.reason;
+        if (reason && PLATFORM_ONLY_BLOCKS.has(reason)) return { key: dep, reason };
+    }
+    return null;
 }
 
 /** The saved toggle of every catalog key (row, else the platform default). */
@@ -246,9 +296,21 @@ export function planFeatureToggle(
         const key = checkToggleable(ctx, change.featureKey);
         const pf = platformOf(ctx, key);
 
+        if (isSubFeature(key)) {
+            fail(StatusCodes.FORBIDDEN, 'SUB_FEATURE_ADMIN_ONLY',
+                'Sub-features are managed by InChange platform administration.',
+                { feature: key, parentKey: getFeatureDefinition(key).parentKey });
+        }
+
         if (change.enabled) {
             requested.set(key, { enabled: true, source: checkCanEnable(ctx, key, 'USER_TOGGLE') });
             continue;
+        }
+        if (defaultLocksOn(ctx, key)) {
+            fail(StatusCodes.FORBIDDEN, 'FEATURE_DEFAULT_LOCKED',
+                `${label(key)} is included by default for ${workspaceTypeLabel(ctx.workspaceType)} `
+                + 'workspaces and cannot be turned off.',
+                { feature: key, workspaceType: ctx.workspaceType });
         }
         if (adminLocksOn(ctx, key)) {
             fail(StatusCodes.FORBIDDEN, 'FEATURE_ADMIN_ENABLED',
@@ -274,24 +336,40 @@ export function planFeatureToggle(
     // Active features that would silently stop working because something
     // they require is switched off in this batch. Read from the on-state, not
     // the saved toggle, so an admin-forced feature saved OFF still counts.
-    const stranded = [...activeBefore].filter(
+    const affected = [...activeBefore].filter(
         (key) => !activeAfter.has(key) && !requested.has(key) && onAfter.get(key) === true,
     );
+    // A feature InChange holds on cannot be cascaded off, and must not be
+    // left on without what it requires: refuse the whole change, with or
+    // without cascadeDependents (cascading could not help). That includes an
+    // admin-locked sub-feature, and a module included by default.
+    const locked = affected.filter((key) => adminLocksOn(ctx, key));
+    if (locked.length) {
+        fail(StatusCodes.FORBIDDEN, 'FEATURE_ADMIN_ENABLED',
+            `This cannot be turned off while ${locked.map(label).join('; ')}, switched on for this `
+            + 'workspace by InChange, requires it. Contact support to change that.',
+            { dependents: locked });
+    }
+    const defaultLocked = affected.filter((key) => defaultLocksOn(ctx, key));
+    if (defaultLocked.length) {
+        fail(StatusCodes.FORBIDDEN, 'FEATURE_DEFAULT_LOCKED',
+            `This cannot be turned off while ${defaultLocked.map(label).join('; ')}, included by default `
+            + `for ${workspaceTypeLabel(ctx.workspaceType)} workspaces, requires it.`,
+            { dependents: defaultLocked });
+    }
+    // Sub-features under a parent going off are not dependents to confirm or
+    // rewrite: their rows stay as they are and they rest dormant
+    // (PARENT_DISABLED) until the parent is back. Only modules that require
+    // what is turned off need the cascade.
+    const stranded = affected.filter((key) => {
+        const parent = getFeatureDefinition(key).parentKey;
+        return !(parent && !activeAfter.has(parent));
+    });
     const cascaded = new Set<FeatureKeyId>();
     if (stranded.length) {
-        // A feature InChange holds on cannot be cascaded off, and must not be
-        // left on without what it requires: refuse the whole change, with or
-        // without cascadeDependents (cascading could not help).
-        const locked = stranded.filter((key) => adminLocksOn(ctx, key));
-        if (locked.length) {
-            fail(StatusCodes.FORBIDDEN, 'FEATURE_ADMIN_ENABLED',
-                `This cannot be turned off while ${locked.map(label).join(', ')}, switched on for this `
-                + 'workspace by InChange, requires it. Contact support to change that.',
-                { dependents: locked });
-        }
         if (!options.cascadeDependents) {
             fail(StatusCodes.BAD_REQUEST, 'FEATURE_HAS_ACTIVE_DEPENDENTS',
-                `Turning this off would also turn off ${stranded.map(label).join(', ')}. `
+                `Turning this off would also turn off ${stranded.map(label).join('; ')}. `
                 + 'Send cascadeDependents: true to turn them off together. Your records are kept.',
                 { dependents: stranded });
         }
@@ -306,8 +384,16 @@ export function planFeatureToggle(
     for (const [key, r] of requested) {
         if (!r.enabled || activeAfter.has(key)) continue;
         const missing = getTransitiveDependencies(key).filter((dep) => !activeAfter.has(dep));
+        const blocked = unavailableRequirement(ctx, missing);
+        if (blocked) {
+            // The workspace cannot fix this by turning more on.
+            fail(StatusCodes.FORBIDDEN, 'FEATURE_DEPENDENCY_UNAVAILABLE',
+                `${label(key)} cannot be turned on because ${label(blocked.key)} `
+                + `${featureBlockPhrase(blocked.reason)}.`,
+                { feature: key, dependency: blocked.key, reason: blocked.reason, missing });
+        }
         fail(StatusCodes.BAD_REQUEST, 'FEATURE_DEPENDENCY_VIOLATION',
-            `${label(key)} needs ${missing.map(label).join(', ')}. Turn ${missing.length > 1 ? 'them' : 'it'} on in the same change.`,
+            `${label(key)} needs ${missing.map(label).join('; ')}. Turn ${missing.length > 1 ? 'them' : 'it'} on in the same change.`,
             { feature: key, missing });
     }
 
@@ -318,10 +404,15 @@ export function planFeatureToggle(
 }
 
 /**
- * The wizard: `selected` is the complete set of features to start with (the
- * core spine is implied). Every eligible feature gets a saved row — selected
- * ones ON, the rest OFF — so the new workspace never silently inherits a
- * platform default its owner unticked.
+ * The wizard: `selected` is the set of top-level modules to start with (the
+ * core spine is implied). Every eligible feature gets a saved row:
+ *   - modules included by default for business workspaces are always on
+ *     (naming or leaving them out changes nothing);
+ *   - the other top-level modules are on exactly when selected;
+ *   - sub-features start from their platform default (on, unless InChange
+ *     changed it) whether or not their parent is selected — under an
+ *     unselected parent they rest dormant and wake with it later. Naming a
+ *     sub-feature is accepted for older clients and ignored.
  */
 export function planSetupSelection(
     ctx: FeatureToggleContext,
@@ -335,17 +426,32 @@ export function planSetupSelection(
         // Naming the core spine is harmless: it is always on.
         if (platformOf(ctx, raw).activationMode === 'CORE_LOCKED') continue;
         const key = checkToggleable(ctx, raw);
+        if (isSubFeature(key)) continue;
         chosen.set(key, checkCanEnable(ctx, key, 'SETUP_WIZARD'));
     }
 
     const on = new Map<FeatureKeyId, boolean>();
-    for (const d of FEATURE_CATALOG) on.set(d.key, chosen.has(d.key));
+    for (const d of FEATURE_CATALOG) {
+        on.set(
+            d.key,
+            isSubFeature(d.key)
+                ? defaultEnabledFor(platformOf(ctx, d.key), ctx.workspaceType)
+                : chosen.has(d.key),
+        );
+    }
     const active = activeFeatures(onState({ ...ctx, rows: new Map() }, on));
     for (const key of chosen.keys()) {
         if (active.has(key)) continue;
         const missing = getTransitiveDependencies(key).filter((dep) => !active.has(dep));
+        const blocked = unavailableRequirement(ctx, missing);
+        if (blocked) {
+            fail(StatusCodes.FORBIDDEN, 'FEATURE_DEPENDENCY_UNAVAILABLE',
+                `${label(key)} cannot be turned on because ${label(blocked.key)} `
+                + `${featureBlockPhrase(blocked.reason)}.`,
+                { feature: key, dependency: blocked.key, reason: blocked.reason, missing });
+        }
         fail(StatusCodes.BAD_REQUEST, 'FEATURE_DEPENDENCY_VIOLATION',
-            `${label(key)} needs ${missing.map(label).join(', ')}. Select ${missing.length > 1 ? 'them' : 'it'} too.`,
+            `${label(key)} needs ${missing.map(label).join('; ')}. Select ${missing.length > 1 ? 'them' : 'it'} too.`,
             { feature: key, missing });
     }
 
@@ -357,8 +463,23 @@ export function planSetupSelection(
             writes.push({ key: d.key, enabled: true, source: 'DEFAULT', cascaded: false });
             continue;
         }
+        if (isSubFeature(d.key)) {
+            writes.push({
+                key: d.key,
+                enabled: defaultEnabledFor(pf, ctx.workspaceType),
+                source: 'DEFAULT',
+                cascaded: false,
+            });
+            continue;
+        }
         const source = chosen.get(d.key);
-        writes.push({ key: d.key, enabled: Boolean(source), source: source ?? 'SETUP_WIZARD', cascaded: false });
+        if (source) {
+            writes.push({ key: d.key, enabled: true, source, cascaded: false });
+        } else if (isDefaultLocked(d, pf, ctx.workspaceType)) {
+            writes.push({ key: d.key, enabled: true, source: 'DEFAULT', cascaded: false });
+        } else {
+            writes.push({ key: d.key, enabled: false, source: 'SETUP_WIZARD', cascaded: false });
+        }
     }
     return writes;
 }

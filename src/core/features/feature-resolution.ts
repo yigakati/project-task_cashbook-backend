@@ -9,6 +9,7 @@
 import {
     FEATURE_CATALOG,
     type FeatureActivationModeId,
+    type FeatureDefinition,
     type FeatureKeyId,
     type FeatureLifecycleId,
     type WorkspaceTypeId,
@@ -50,12 +51,28 @@ export interface ResolvedFeature {
     /** Whether the workspace's own saved toggle is on (before platform/superadmin gating). */
     workspaceEnabled: boolean;
     lifecycle: FeatureLifecycleId;
-    /** Whether an Owner/Admin (or Superadmin in preview) can toggle this in Settings/Wizard. */
+    /**
+     * Whether an Owner/Admin (or Superadmin in preview) can toggle this in
+     * Settings/Wizard. Always false for a sub-feature: InChange manages those.
+     */
     canToggle: boolean;
+    /**
+     * True for a PUBLISHED top-level module whose platform default is ON for
+     * this workspace type: it is included automatically and cannot be
+     * switched off (only a platform FORCE_DISABLE takes it away).
+     */
+    defaultLocked: boolean;
     /** Whether the feature should appear in Settings/Wizard. */
     visibleInSettings: boolean;
     /** True ONLY when the caller is a superadmin using a non-live feature they opted into. */
     isAdminPreview: boolean;
+    /**
+     * Set when this feature is live itself but usable only because a parent or
+     * hard dependency is in the caller's admin preview (e.g. Invoicing while a
+     * superadmin previews a rolled-back Receivables & payables): the root
+     * feature being previewed. Null otherwise.
+     */
+    previewVia: FeatureKeyId | null;
     /** True if the caller is a superadmin who may opt into this non-live feature. */
     adminPreviewAvailable: boolean;
     adminOverride: FeatureAdminOverrideId;
@@ -67,6 +84,27 @@ export interface ResolvedFeature {
 }
 
 export type ResolvedFeatureMap = Record<FeatureKeyId, ResolvedFeature>;
+
+/**
+ * How each block reads after a feature's label ("Inventory is temporarily
+ * unavailable"). Shared by API errors and the toggle planner; blocks a
+ * regular user must not learn about read as "is not available".
+ */
+export const FEATURE_BLOCK_PHRASES: Partial<Record<FeatureBlockReason, string>> = {
+    WORKSPACE_DISABLED: 'is not enabled for this workspace',
+    PARENT_DISABLED: 'is not enabled for this workspace',
+    DEPENDENCY_DISABLED: 'is not enabled for this workspace',
+    WORKSPACE_TYPE_UNSUPPORTED: 'is not available for this type of workspace',
+    ADMIN_FORCE_DISABLED: 'has been turned off for this workspace by InChange',
+    PLATFORM_ROLLED_BACK: 'is temporarily unavailable',
+    PLATFORM_COMING_SOON: 'is coming soon',
+    PLAN_REQUIRED: "is not included in this workspace's plan",
+};
+
+/** The phrase for a block, falling back to a neutral one (hidden, beta, grant-only). */
+export function featureBlockPhrase(reason: FeatureBlockReason | undefined): string {
+    return (reason && FEATURE_BLOCK_PHRASES[reason]) ?? 'is not available';
+}
 
 /** Who is asking. Background jobs resolve as SYSTEM_ACTOR, i.e. never as a superadmin. */
 export interface FeatureActor {
@@ -162,7 +200,14 @@ function workspaceConfigFor(
 
 type Evaluated = Omit<
     ResolvedFeature,
-    'key' | 'parentKey' | 'lifecycle' | 'adminOverride' | 'source' | 'requires' | 'workspaceEnabled'
+    | 'key'
+    | 'parentKey'
+    | 'lifecycle'
+    | 'adminOverride'
+    | 'source'
+    | 'requires'
+    | 'workspaceEnabled'
+    | 'previewVia'
 >;
 
 const blocked = (
@@ -172,6 +217,7 @@ const blocked = (
 ): Evaluated => ({
     enabled: false,
     canToggle: false,
+    defaultLocked: false,
     visibleInSettings,
     isAdminPreview: false,
     adminPreviewAvailable: false,
@@ -190,6 +236,7 @@ function superadminPreview(ws: WorkspaceFeatureConfig, pf: PlatformFeatureConfig
     return {
         enabled: ws.enabled,
         canToggle: true,
+        defaultLocked: false,
         visibleInSettings: true,
         isAdminPreview: ws.enabled,
         adminPreviewAvailable: true,
@@ -199,10 +246,29 @@ function superadminPreview(ws: WorkspaceFeatureConfig, pf: PlatformFeatureConfig
 }
 
 /**
+ * Whether a PUBLISHED top-level module is included by default for a workspace
+ * type and so cannot be switched off there (FORCE_DISABLE aside). Pure on the
+ * platform row: callers check lifecycle-independent rules themselves.
+ */
+export function isDefaultLocked(
+    def: Pick<FeatureDefinition, 'parentKey' | 'activationMode'>,
+    pf: Pick<PlatformFeatureConfig, 'lifecycle' | 'defaultPersonal' | 'defaultBusiness'>,
+    workspaceType: WorkspaceTypeId,
+): boolean {
+    return (
+        def.activationMode !== 'CORE_LOCKED'
+        && def.parentKey === null
+        && pf.lifecycle === 'PUBLISHED'
+        && defaultEnabledFor(pf, workspaceType)
+    );
+}
+
+/**
  * Layers 4 and 5 for one feature, ignoring the parent (layer 3 is applied by
  * the caller on top, so Settings can still show what a sub-feature would be).
  */
 function evaluatePlatformAndWorkspace(
+    def: FeatureDefinition,
     pf: PlatformFeatureConfig,
     ws: WorkspaceFeatureConfig,
     input: FeatureResolutionInput,
@@ -229,10 +295,27 @@ function evaluatePlatformAndWorkspace(
             ) {
                 return blocked('PLAN_REQUIRED', true);
             }
+            // Default = locked ON: a live top-level module the platform turns on
+            // by default for this workspace type is included, whatever the
+            // saved toggle says. Live — flipping the platform default changes
+            // every workspace of the type at once; FORCE_DISABLE (layer 4)
+            // still takes it away from one workspace.
+            if (isDefaultLocked(def, pf, input.workspaceType)) {
+                return {
+                    enabled: true,
+                    canToggle: false,
+                    defaultLocked: true,
+                    visibleInSettings: true,
+                    isAdminPreview: false,
+                    adminPreviewAvailable: false,
+                    statusMessage: pf.statusMessage,
+                };
+            }
             const effective = ws.enabled || ws.adminOverride === 'FORCE_ENABLE';
             return {
                 enabled: effective,
                 canToggle: ws.adminOverride !== 'FORCE_ENABLE',
+                defaultLocked: false,
                 visibleInSettings: true,
                 isAdminPreview: false,
                 adminPreviewAvailable: false,
@@ -252,6 +335,7 @@ function evaluatePlatformAndWorkspace(
                 return {
                     enabled: ws.enabled,
                     canToggle: true,
+                    defaultLocked: false,
                     visibleInSettings: true,
                     isAdminPreview: false,
                     adminPreviewAvailable: false,
@@ -290,6 +374,7 @@ export function resolveFeatureSet(input: FeatureResolutionInput): ResolvedFeatur
             source: ws.source,
             requires: [...def.requires],
             workspaceEnabled: ws.enabled,
+            previewVia: null,
         };
 
         // Layer 1 — workspace-type eligibility binds everyone, superadmins included.
@@ -305,6 +390,7 @@ export function resolveFeatureSet(input: FeatureResolutionInput): ResolvedFeatur
                 workspaceEnabled: true,
                 enabled: true,
                 canToggle: false,
+                defaultLocked: false,
                 visibleInSettings: true,
                 isAdminPreview: false,
                 adminPreviewAvailable: false,
@@ -313,7 +399,11 @@ export function resolveFeatureSet(input: FeatureResolutionInput): ResolvedFeatur
             continue;
         }
 
-        const evaluated = evaluatePlatformAndWorkspace(pf, ws, input);
+        const raw = evaluatePlatformAndWorkspace(def, pf, ws, input);
+        // Sub-features are InChange's to manage (platform lifecycle, defaults
+        // and per-workspace overrides): no workspace switch, superadmins'
+        // own Settings included.
+        const evaluated: Evaluated = def.parentKey ? { ...raw, canToggle: false } : raw;
 
         // Layer 3 — a sub-feature is never active while its parent is not.
         const parentEnabled = def.parentKey ? out[def.parentKey]?.enabled === true : true;
@@ -358,9 +448,29 @@ export function resolveFeatureSet(input: FeatureResolutionInput): ResolvedFeatur
             }
         }
 
-        out[def.key] = { ...common, ...evaluated };
+        out[def.key] = { ...common, ...evaluated, previewVia: inheritedPreview(def, evaluated, out) };
     }
     return out;
+}
+
+/**
+ * The previewed feature a live, enabled feature relies on — its parent or a
+ * hard dependency in the caller's admin preview, or what one of those relies
+ * on — so the UI can say the page works only because of that preview.
+ */
+function inheritedPreview(
+    def: FeatureDefinition,
+    evaluated: Evaluated,
+    resolved: Partial<ResolvedFeatureMap>,
+): FeatureKeyId | null {
+    if (!evaluated.enabled || evaluated.isAdminPreview) return null;
+    for (const req of def.requires) {
+        const dep = resolved[req];
+        if (!dep?.enabled) continue;
+        if (dep.isAdminPreview) return req;
+        if (dep.previewVia) return dep.previewVia;
+    }
+    return null;
 }
 
 /**

@@ -212,12 +212,24 @@ export class WorkspaceFeaturesService {
      * explicit opt-in previews. Ineligible and withdrawn items are left out.
      */
     async setupCatalog(workspaceType: WorkspaceTypeId, actor: FeatureActor & { userId: string }) {
-        const resolved = (
-            await this.resolver.resolveForWorkspaces(
-                [{ id: 'new', type: workspaceType, ownerId: actor.userId, features: [] }],
-                actor,
-            )
-        ).get('new')!;
+        // A brand-new workspace, and the same workspace with every module on:
+        // the second says which sub-features come with their module when it
+        // is chosen (the first has them all resting under unchosen parents).
+        const everyModuleOn = FEATURE_CATALOG.filter((d) => d.parentKey === null).map((d) => ({
+            featureKey: d.key,
+            enabled: true,
+            source: 'DEFAULT' as const,
+            adminOverride: 'NONE' as const,
+        }));
+        const both = await this.resolver.resolveForWorkspaces(
+            [
+                { id: 'new', type: workspaceType, ownerId: actor.userId, features: [] },
+                { id: 'with-modules', type: workspaceType, ownerId: actor.userId, features: everyModuleOn },
+            ],
+            actor,
+        );
+        const resolved = both.get('new')!;
+        const withModules = both.get('with-modules')!;
 
         const items = FEATURE_CATALOG.flatMap((d) => {
             const f: ResolvedFeature = resolved[d.key];
@@ -233,6 +245,12 @@ export class WorkspaceFeaturesService {
                     hasQuickSetup: d.hasQuickSetup,
                     lifecycle: f.lifecycle,
                     coreLocked: d.activationMode === 'CORE_LOCKED',
+                    // Included by default for the type: shown as included, never a choice.
+                    defaultLocked: f.defaultLocked,
+                    /** InChange manages it; it follows its parent with the platform default. */
+                    subFeature: d.parentKey !== null,
+                    /** For a sub-feature: whether it is live once its module is (the "Includes" line). */
+                    ...(d.parentKey !== null ? { includedWithParent: withModules[d.key].enabled } : {}),
                     selectable: f.canToggle,
                     defaultSelected: f.enabled,
                     isAdminPreview: f.adminPreviewAvailable,

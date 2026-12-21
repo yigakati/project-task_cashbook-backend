@@ -267,7 +267,8 @@ export class FeatureResolverService {
      * Of `workspaceIds`, the ones where `key` is active for `actor` (a system
      * actor by default — what background jobs use, never a superadmin
      * preview). Batched: one workspace query per 500 ids, reading only the
-     * rows for `key` and its ancestors, plus the cached platform catalog.
+     * rows for `key` and everything it depends on (its parent chain and
+     * other hard dependencies), plus the cached platform catalog.
      */
     async enabledWorkspaceIds(
         key: FeatureKeyId,
@@ -346,8 +347,8 @@ export class FeatureResolverService {
 
     /**
      * The global kill-switch on a feature for regular users: the first of the
-     * feature and its ancestors that is HIDDEN or ROLLED_BACK, or null when
-     * none is. Person-scoped portals (doc §2.4) use this: they are not tied
+     * feature, its ancestors and its other hard dependencies (Item rentals →
+     * Inventory) that is HIDDEN or ROLLED_BACK, or null when none is. Person-scoped portals (doc §2.4) use this: they are not tied
      * to a workspace's own toggle, but a global withdrawal still closes them.
      * Superadmins are never blocked here.
      */
@@ -362,14 +363,12 @@ export class FeatureResolverService {
     } | null> {
         if (actor.isSuperAdmin) return null;
         const platform = await this.getPlatformFeatures(db);
-        let current: FeatureKeyId | null = key;
-        while (current) {
+        for (const current of withdrawalChain(key)) {
             const row = platform.get(current);
             const lifecycle = row?.lifecycle ?? getFeatureDefinition(current).initialLifecycle;
             if (lifecycle === 'HIDDEN' || lifecycle === 'ROLLED_BACK') {
                 return { key: current, lifecycle, statusMessage: row?.statusMessage ?? null };
             }
-            current = getFeatureDefinition(current).parentKey;
         }
         return null;
     }
@@ -382,4 +381,12 @@ export class FeatureResolverService {
     ): Promise<boolean> {
         return (await this.globalWithdrawal(key, actor, db)) !== null;
     }
+}
+
+/**
+ * A feature, then what it depends on nearest-first (parent chain and other
+ * hard dependencies): where a global withdrawal can come from.
+ */
+export function withdrawalChain(key: FeatureKeyId): FeatureKeyId[] {
+    return [key, ...getTransitiveDependencies(key).reverse()];
 }

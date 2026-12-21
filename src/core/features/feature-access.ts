@@ -16,11 +16,12 @@ import { container } from 'tsyringe';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { AppError, FeatureDisabledError, NotFoundError } from '../errors/AppError';
 import { type FeatureKeyId, getFeatureDefinition } from './feature-catalog';
-import type {
-    FeatureActor,
-    FeatureBlockReason,
-    ResolvedFeature,
-    ResolvedFeatureMap,
+import {
+    type FeatureActor,
+    type FeatureBlockReason,
+    type ResolvedFeature,
+    type ResolvedFeatureMap,
+    featureBlockPhrase,
 } from './feature-resolution';
 import { FeatureResolverService, type FeatureResolutionMemo } from './feature-resolver.service';
 
@@ -44,17 +45,6 @@ const ADMIN_SENSITIVE_REASONS: ReadonlySet<FeatureBlockReason> = new Set<Feature
     'PLATFORM_ROLLED_BACK',
     'ADMIN_GRANT_REQUIRED',
 ]);
-
-const ROOT_REASON_MESSAGES: Partial<Record<FeatureBlockReason, string>> = {
-    WORKSPACE_DISABLED: 'is not enabled for this workspace',
-    PARENT_DISABLED: 'is not enabled for this workspace',
-    DEPENDENCY_DISABLED: 'is not enabled for this workspace',
-    WORKSPACE_TYPE_UNSUPPORTED: 'is not available for this type of workspace',
-    ADMIN_FORCE_DISABLED: 'has been turned off for this workspace by InChange',
-    PLATFORM_ROLLED_BACK: 'is temporarily unavailable',
-    PLATFORM_COMING_SOON: 'is coming soon',
-    PLAN_REQUIRED: 'is not included in this workspace\'s plan',
-};
 
 /**
  * The block that actually stops this feature: walks up disabled parents
@@ -103,7 +93,7 @@ export function featureBlockedError(
         return new NotFoundError(label);
     }
 
-    const what = ROOT_REASON_MESSAGES[rootReason] ?? 'is not available';
+    const what = featureBlockPhrase(rootReason);
     const message =
         root.key === key
             ? `${label} ${what}.`

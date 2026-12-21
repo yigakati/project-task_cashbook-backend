@@ -156,11 +156,13 @@ export class PlatformFeaturesService {
                 ...(dto.defaultPersonal !== undefined ? { defaultPersonal: dto.defaultPersonal } : {}),
                 ...(dto.defaultBusiness !== undefined ? { defaultBusiness: dto.defaultBusiness } : {}),
                 ...(dto.minPlan !== undefined ? { minPlan: dto.minPlan } : {}),
-                // Clear a stale rollback/coming-soon notice when moving back to
-                // PUBLISHED unless the request supplies a new one.
+                // A notice describes the lifecycle it was written for (a
+                // rollback, a coming-soon date): any lifecycle change — out of
+                // ROLLED_BACK into BETA or HIDDEN too, not only back to
+                // PUBLISHED — clears it unless the request supplies a new one.
                 ...(dto.statusMessage !== undefined
                     ? { statusMessage: dto.statusMessage || null }
-                    : lifecycleChanged && dto.lifecycle === 'PUBLISHED'
+                    : lifecycleChanged
                       ? { statusMessage: null }
                       : {}),
                 ...(lifecycleChanged && dto.lifecycle === 'PUBLISHED' ? { publishedAt: now } : {}),
@@ -236,10 +238,10 @@ export class PlatformFeaturesService {
                 ? {
                       warning: [
                           affectedChildren.length
-                              ? `Unavailable with it: ${affectedChildren.map((c) => labelOf(c.key)).join(', ')}.`
+                              ? `Unavailable with it: ${affectedChildren.map((c) => labelOf(c.key)).join('; ')}.`
                               : null,
                           liveDependents.length
-                              ? `Also unavailable while this is off (require it): ${liveDependents.map((d) => labelOf(d.key)).join(', ')}.`
+                              ? `Also unavailable while this is off (require it): ${liveDependents.map((d) => labelOf(d.key)).join('; ')}.`
                               : null,
                       ].filter(Boolean).join(' '),
                   }
