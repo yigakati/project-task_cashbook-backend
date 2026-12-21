@@ -647,17 +647,27 @@ describe('stock request send checks the sending workspace', () => {
         return { vendorWs, send };
     }
 
-    it('refuses while the sender has stock transfers off, then sends once it is on', async () => {
+    it('auto-unlocks stock transfers when the vendor owner has them off, and sends cleanly', async () => {
         const f = await pendingRequest();
         await setFeature(f.vendorWs.id, 'INVENTORY.STOCK_TRANSFERS', false);
-        const off = await f.send();
-        expect(off.status).toBe(403);
-        expect(off.body.details).toMatchObject({ feature: 'INVENTORY.STOCK_TRANSFERS', reason: 'WORKSPACE_DISABLED' });
-
-        await setFeature(f.vendorWs.id, 'INVENTORY.STOCK_TRANSFERS', true);
         const sent = await f.send();
         expect(sent.status).toBe(200);
         expect(sent.body.data.status).toBe('SENT');
+        expect(sent.body.data.autoUnlockedFeatures).toEqual(['INVENTORY.STOCK_TRANSFERS']);
+
+        const row = await testPrisma.workspaceFeature.findUniqueOrThrow({
+            where: {
+                workspaceId_featureKey: {
+                    workspaceId: f.vendorWs.id,
+                    featureKey: 'INVENTORY.STOCK_TRANSFERS',
+                },
+            },
+        });
+        expect(row).toMatchObject({
+            enabled: true,
+            source: 'AUTO_UNLOCK',
+            autoUnlockedReason: 'STOCK_TRANSFER_ACCEPTED',
+        });
     });
 
     it('refuses while InChange has forced stock transfers, or the sender\'s whole inventory, off', async () => {
