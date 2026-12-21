@@ -75,8 +75,14 @@ describe('resolveFeatureSet — output', () => {
     it('falls back to the platform default for a workspace with no saved row', () => {
         const out = resolve({ type: 'BUSINESS' });
         expect(out.INVOICING).toMatchObject({
+            enabled: false,
+            workspaceEnabled: false,
+            reason: 'WORKSPACE_DISABLED',
+            source: 'DEFAULT',
+        });
+        expect(out.OBLIGATIONS).toMatchObject({
             enabled: true,
-            workspaceEnabled: true,
+            defaultLocked: true,
             source: 'DEFAULT',
         });
         expect(out.INVENTORY).toMatchObject({
@@ -541,8 +547,10 @@ describe('layer 3b — hard cross-module dependency cascade (M1)', () => {
     });
 
     it('preserves PLAN_REQUIRED and canToggle when OBLIGATIONS is merely WORKSPACE_DISABLED', () => {
+        // OBLIGATIONS made selectable (not a locked default) so it can be off.
+        const selectable = { defaultBusiness: false, defaultPersonal: false };
         const res = resolve({
-            platform: { INVOICING: { minPlan: 'GROWTH' } },
+            platform: { INVOICING: { minPlan: 'GROWTH' }, OBLIGATIONS: selectable },
             rows: { OBLIGATIONS: { enabled: false }, INVOICING: { enabled: false } },
             ownerPlan: 'FREE',
             planLimitsEnforced: true,
@@ -553,6 +561,7 @@ describe('layer 3b — hard cross-module dependency cascade (M1)', () => {
         });
 
         const toggleable = resolve({
+            platform: { OBLIGATIONS: selectable },
             rows: { OBLIGATIONS: { enabled: false }, INVOICING: { enabled: false } },
         });
         expect(toggleable.INVOICING).toMatchObject({
@@ -560,6 +569,116 @@ describe('layer 3b — hard cross-module dependency cascade (M1)', () => {
             canToggle: true,
             reason: 'WORKSPACE_DISABLED',
         });
+    });
+});
+
+describe('default = locked ON', () => {
+    it('locks the published top-level defaults on, whatever is saved, for both types', () => {
+        for (const type of ['PERSONAL', 'BUSINESS'] as const) {
+            for (const actor of [REGULAR, SUPER]) {
+                const out = resolve({ type, actor, rows: { OBLIGATIONS: { enabled: false }, TARGETS: { enabled: false } } });
+                for (const key of ['OBLIGATIONS', 'TARGETS'] as const) {
+                    expect(out[key]).toMatchObject({
+                        enabled: true,
+                        canToggle: false,
+                        defaultLocked: true,
+                        workspaceEnabled: false,
+                    });
+                    expect(out[key].reason).toBeUndefined();
+                }
+                expect(out.CASHBOOKS).toMatchObject({ enabled: true, canToggle: false, defaultLocked: false });
+            }
+        }
+    });
+
+    it('still applies the plan gate to a locked default', () => {
+        const out = resolve({
+            platform: { TARGETS: { minPlan: 'GROWTH' } },
+            ownerPlan: 'FREE',
+            planLimitsEnforced: true,
+        });
+        expect(out.TARGETS).toMatchObject({ enabled: false, reason: 'PLAN_REQUIRED', defaultLocked: false });
+    });
+
+    it('yields to FORCE_DISABLE, superadmins included', () => {
+        for (const actor of [REGULAR, SUPER]) {
+            const out = resolve({ actor, rows: { TARGETS: { adminOverride: 'FORCE_DISABLE' } } });
+            expect(out.TARGETS).toMatchObject({ enabled: false, reason: 'ADMIN_FORCE_DISABLED', defaultLocked: false });
+        }
+    });
+
+    it('follows the platform default live, and only while published', () => {
+        expect(resolve({ platform: { HOUSING: { defaultBusiness: true } } }).HOUSING)
+            .toMatchObject({ enabled: true, defaultLocked: true });
+        expect(resolve({ type: 'PERSONAL', platform: { HOUSING: { defaultBusiness: true } } }).HOUSING)
+            .toMatchObject({ enabled: false, defaultLocked: false });
+        expect(resolve({ platform: { OBLIGATIONS: { defaultBusiness: false } }, rows: { OBLIGATIONS: { enabled: false } } }).OBLIGATIONS)
+            .toMatchObject({ enabled: false, canToggle: true, defaultLocked: false });
+        const rolledBack = resolve({ platform: { TARGETS: { lifecycle: 'ROLLED_BACK' } } });
+        expect(rolledBack.TARGETS).toMatchObject({ enabled: false, reason: 'PLATFORM_ROLLED_BACK', defaultLocked: false });
+    });
+
+    it('never locks a sub-feature, and never lets a workspace switch one', () => {
+        const out = resolve({ rows: { INVENTORY: {}, TICKETING: {} }, actor: SUPER });
+        for (const key of ['CASHBOOKS.RECEIPTS', 'INVENTORY.STOCK_TRANSFERS', 'TICKETING.MEMBERSHIPS'] as const) {
+            expect(out[key]).toMatchObject({ enabled: true, canToggle: false, defaultLocked: false });
+        }
+    });
+});
+
+describe('promoted modules', () => {
+    it('Item rentals and Expense claims go DEPENDENCY_DISABLED, not PARENT_DISABLED, without what they require', () => {
+        const out = resolve({
+            rows: {
+                INVENTORY: { enabled: false },
+                'INVENTORY.ITEM_RENTALS': { enabled: true },
+                PROJECTS_TASKS: { enabled: false },
+                'PROJECTS_TASKS.EXPENSE_CLAIMS': { enabled: true },
+            },
+        });
+        expect(out['INVENTORY.ITEM_RENTALS']).toMatchObject({ parentKey: null, enabled: false, reason: 'DEPENDENCY_DISABLED', canToggle: true });
+        expect(out['PROJECTS_TASKS.EXPENSE_CLAIMS']).toMatchObject({ parentKey: null, enabled: false, reason: 'DEPENDENCY_DISABLED' });
+    });
+
+    it('are their own toggles once what they require is on', () => {
+        const out = resolve({ rows: { INVENTORY: {}, 'INVENTORY.ITEM_RENTALS': { enabled: false } } });
+        expect(out['INVENTORY.ITEM_RENTALS']).toMatchObject({ enabled: false, reason: 'WORKSPACE_DISABLED', canToggle: true });
+    });
+});
+
+describe('preview inherited from a parent or dependency (previewVia)', () => {
+    const rolledBackObligations = { OBLIGATIONS: { lifecycle: 'ROLLED_BACK' as const } };
+    const rows = {
+        OBLIGATIONS: { enabled: true, source: 'ADMIN_PREVIEW_TOGGLE' as const },
+        INVOICING: { enabled: true },
+        'INVOICING.CATALOG': { enabled: true },
+    };
+
+    it('names the previewed dependency on a live feature that relies on it', () => {
+        const admin = resolve({ actor: SUPER, platform: rolledBackObligations, rows });
+        expect(admin.OBLIGATIONS).toMatchObject({ isAdminPreview: true, previewVia: null });
+        expect(admin.INVOICING).toMatchObject({ enabled: true, isAdminPreview: false, previewVia: 'OBLIGATIONS' });
+        // Through Invoicing, its catalog relies on the same preview.
+        expect(admin['INVOICING.CATALOG']).toMatchObject({ enabled: true, previewVia: 'OBLIGATIONS' });
+        expect(admin['OBLIGATIONS.PEER_LINKS']).toMatchObject({ enabled: true, previewVia: 'OBLIGATIONS' });
+    });
+
+    it('names a previewed parent on its sub-features', () => {
+        const admin = resolve({
+            actor: SUPER,
+            platform: { TICKETING: { lifecycle: 'HIDDEN' } },
+            rows: { TICKETING: { enabled: true }, 'TICKETING.MEMBERSHIPS': { enabled: true } },
+        });
+        expect(admin['TICKETING.MEMBERSHIPS']).toMatchObject({ enabled: true, previewVia: 'TICKETING' });
+    });
+
+    it('is null for regular users, for a feature in its own preview, and when nothing is previewed', () => {
+        const regular = resolve({ platform: rolledBackObligations, rows });
+        expect(regular.INVOICING).toMatchObject({ enabled: false, previewVia: null });
+        const own = resolve({ actor: SUPER, platform: { INVOICING: { lifecycle: 'BETA' } }, rows: { INVOICING: {} } });
+        expect(own.INVOICING).toMatchObject({ isAdminPreview: true, previewVia: null });
+        const live = resolve({ actor: SUPER, rows: { INVOICING: {} } });
+        expect(live.INVOICING.previewVia).toBeNull();
     });
 });
 

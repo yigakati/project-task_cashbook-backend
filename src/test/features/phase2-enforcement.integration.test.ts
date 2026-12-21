@@ -420,18 +420,23 @@ describe('workspace feature settings', () => {
             .send({ changes: [{ featureKey: 'INVENTORY', enabled: false }] });
         expect(refused.status).toBe(400);
         expect(refused.body.code).toBe('FEATURE_HAS_ACTIVE_DEPENDENTS');
-        expect(refused.body.details.dependents).toEqual(
-            expect.arrayContaining(['INVENTORY.STOCK_TRANSFERS', 'INVENTORY.ITEM_RENTALS']),
-        );
+        // Item rentals is a module that needs Inventory; Stock transfers is
+        // Inventory's own sub-feature and simply rests with it (Phase 7).
+        expect(refused.body.details.dependents).toEqual(['INVENTORY.ITEM_RENTALS']);
 
         const cascaded = await request(app)
             .patch(url).set('Cookie', cookie)
             .send({ changes: [{ featureKey: 'INVENTORY', enabled: false }], cascadeDependents: true });
         expect(cascaded.status).toBe(200);
         expect(cascaded.body.data.resolvedFeatures.INVENTORY.enabled).toBe(false);
+        expect(cascaded.body.data.resolvedFeatures['INVENTORY.STOCK_TRANSFERS']).toMatchObject({
+            enabled: false,
+            reason: 'PARENT_DISABLED',
+            workspaceEnabled: true,
+        });
         expect(
             await testPrisma.auditLog.count({ where: { workspaceId: ws.id, action: 'WORKSPACE_FEATURE_DISABLED' } }),
-        ).toBeGreaterThanOrEqual(3);
+        ).toBe(2);
 
         const core = await request(app)
             .patch(url).set('Cookie', cookie)
@@ -440,8 +445,21 @@ describe('workspace feature settings', () => {
 
         const missing = await request(app)
             .patch(url).set('Cookie', cookie)
-            .send({ changes: [{ featureKey: 'OBLIGATIONS', enabled: false }, { featureKey: 'INVOICING', enabled: true }] });
+            .send({
+                changes: [
+                    { featureKey: 'PROJECTS_TASKS', enabled: false },
+                    { featureKey: 'PROJECTS_TASKS.EXPENSE_CLAIMS', enabled: true },
+                ],
+            });
         expect(missing.status).toBe(400);
+        expect(missing.body.code).toBe('FEATURE_DEPENDENCY_VIOLATION');
+
+        // Receivables & payables is included by default: never switched off.
+        const included = await request(app)
+            .patch(url).set('Cookie', cookie)
+            .send({ changes: [{ featureKey: 'OBLIGATIONS', enabled: false }, { featureKey: 'INVOICING', enabled: true }] });
+        expect(included.status).toBe(403);
+        expect(included.body.code).toBe('FEATURE_DEFAULT_LOCKED');
     });
 
     it('only a member who may update the workspace can change features', async () => {
@@ -486,7 +504,10 @@ describe('POST /workspaces (wizard)', () => {
         expect(res.status).toBe(201);
         const id = res.body.data.id;
         expect(res.body.data.resolvedFeatures.INVENTORY.enabled).toBe(true);
-        expect(res.body.data.resolvedFeatures.TARGETS.enabled).toBe(false);
+        expect(res.body.data.resolvedFeatures['INVENTORY.STOCK_TRANSFERS'].enabled).toBe(true);
+        // Included by default, selected or not.
+        expect(res.body.data.resolvedFeatures.TARGETS).toMatchObject({ enabled: true, defaultLocked: true });
+        expect(res.body.data.resolvedFeatures.ACCOUNTING.enabled).toBe(false);
         expect(res.body.data.resolvedFeatures.CASHBOOKS.enabled).toBe(true);
 
         const ws = await testPrisma.workspace.findUniqueOrThrow({ where: { id } });
@@ -508,7 +529,7 @@ describe('POST /workspaces (wizard)', () => {
 
     it('refuses a selection with an unmet dependency, and creates nothing', async () => {
         const user = await createUser();
-        const res = await create(await cookieFor(user), { selectedFeatures: ['INVOICING'] });
+        const res = await create(await cookieFor(user), { selectedFeatures: ['INVENTORY.ITEM_RENTALS'] });
         expect(res.status).toBe(400);
         expect(res.body.code).toBe('FEATURE_DEPENDENCY_VIOLATION');
         expect(await testPrisma.workspace.count({ where: { ownerId: user.id, type: 'BUSINESS' } })).toBe(0);
@@ -553,10 +574,16 @@ describe('platform feature catalog', () => {
             .send({ lifecycle: 'ROLLED_BACK', rollbackReason: 'stock bug', statusMessage: 'Back soon' });
         expect(res.status).toBe(200);
         expect(res.body.data.feature.unpublishedAt).toBeTruthy();
-        expect(res.body.data.affectedChildren.map((c: { key: string }) => c.key)).toEqual(
-            expect.arrayContaining(['INVENTORY.STOCK_TRANSFERS', 'INVENTORY.ITEM_RENTALS']),
+        expect(res.body.data.affectedChildren.map((c: { key: string }) => c.key)).toEqual([
+            'INVENTORY.STOCK_TRANSFERS',
+        ]);
+        // Item rentals is a module of its own now, unavailable because it needs Inventory.
+        expect(res.body.data.liveDependents.map((c: { key: string }) => c.key)).toEqual([
+            'INVENTORY.ITEM_RENTALS',
+        ]);
+        expect(res.body.data.warning).toBe(
+            'Unavailable with it: Stock transfers. Also unavailable while this is off (require it): Item rentals.',
         );
-        expect(res.body.data.warning).toBeTruthy();
 
         const user = await request(app)
             .get(`/api/v1/workspaces/${ws.id}/inventory/items`)
@@ -583,13 +610,23 @@ describe('background work and hydration', () => {
         const a = await createUser();
         const on = await createWorkspace(a.id);
         const off = await createWorkspace(a.id);
-        await setFeature(off.id, 'TARGETS', false);
+        await setFeature(off.id, 'HOUSING', false);
         const kept = await keepWhereFeatureEnabled(
-            'TARGETS',
+            'HOUSING',
             [{ workspaceId: on.id }, { workspaceId: off.id }],
             (r) => r.workspaceId,
         );
         expect(kept.map((r) => r.workspaceId)).toEqual([on.id]);
+
+        // Targets is included by default: its jobs run even where an older
+        // workspace saved it off.
+        await setFeature(off.id, 'TARGETS', false);
+        const targets = await keepWhereFeatureEnabled(
+            'TARGETS',
+            [{ workspaceId: on.id }, { workspaceId: off.id }],
+            (r) => r.workspaceId,
+        );
+        expect(targets.map((r) => r.workspaceId)).toEqual([on.id, off.id]);
     });
 
     it('marks unpublished portals as previews for a verified superadmin only', async () => {

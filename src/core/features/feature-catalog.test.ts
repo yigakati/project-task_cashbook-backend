@@ -10,6 +10,7 @@ import {
     getTransitiveDependencies,
     getTransitiveDependents,
     isEligibleForWorkspaceType,
+    isSubFeature,
     isValidFeatureKey,
     validateFeatureSelection,
 } from './feature-catalog';
@@ -40,9 +41,47 @@ describe('feature catalog shape', () => {
             if (d.parentKey) {
                 expect(d.key.startsWith(`${d.parentKey}.`)).toBe(true);
                 expect(d.requires).toContain(d.parentKey);
-            } else {
-                expect(d.key).not.toContain('.');
             }
+        }
+    });
+
+    it('keeps exactly the 7 internal sub-features nested, defaulting ON wherever eligible', () => {
+        const subs = FEATURE_CATALOG.filter((d) => isSubFeature(d.key));
+        expect(subs.map((d) => [d.key, d.parentKey])).toEqual([
+            ['CASHBOOKS.SHARED_ENTRIES', 'CASHBOOKS'],
+            ['CASHBOOKS.RECEIPTS', 'CASHBOOKS'],
+            ['OBLIGATIONS.PEER_LINKS', 'OBLIGATIONS'],
+            ['INVOICING.CATALOG', 'INVOICING'],
+            ['INVENTORY.STOCK_TRANSFERS', 'INVENTORY'],
+            ['TIME_ATTENDANCE.LEAVE_OVERTIME', 'TIME_ATTENDANCE'],
+            ['TICKETING.MEMBERSHIPS', 'TICKETING'],
+        ]);
+        for (const d of subs) {
+            expect(d.defaultPersonal).toBe(d.allowPersonal);
+            expect(d.defaultBusiness).toBe(d.allowBusiness);
+        }
+    });
+
+    it('makes Item rentals and Expense claims top-level modules with stable keys', () => {
+        expect(def('INVENTORY.ITEM_RENTALS')).toMatchObject({
+            parentKey: null,
+            requires: ['INVENTORY'],
+            allowPersonal: true,
+            allowBusiness: true,
+            defaultPersonal: false,
+            defaultBusiness: false,
+        });
+        expect(def('PROJECTS_TASKS.EXPENSE_CLAIMS')).toMatchObject({
+            parentKey: null,
+            requires: ['PROJECTS_TASKS', 'OBLIGATIONS'],
+            allowPersonal: false,
+            allowBusiness: true,
+            defaultPersonal: false,
+            defaultBusiness: false,
+        });
+        // Every other dotted key is a real sub-feature; no other key has a dot.
+        for (const d of FEATURE_CATALOG) {
+            if (!d.key.includes('.')) expect(d.parentKey).toBeNull();
         }
     });
 
@@ -83,16 +122,25 @@ describe('workspace-type defaults (doc §2.2)', () => {
         ]);
     });
 
-    it('adds invoicing and accounting for a business', () => {
-        const business = onByDefault('BUSINESS');
+    it('includes the same top-level defaults for a business, with Invoicing and Accounting selectable', () => {
+        const topLevel = (type: 'PERSONAL' | 'BUSINESS') =>
+            onByDefault(type).filter((k) => !isSubFeature(k));
+        expect(topLevel('BUSINESS')).toEqual(['CASHBOOKS', 'OBLIGATIONS', 'TARGETS']);
+        expect(topLevel('PERSONAL')).toEqual(['CASHBOOKS', 'OBLIGATIONS', 'TARGETS']);
         for (const k of [
             'INVOICING',
-            'INVOICING.CATALOG',
             'ACCOUNTING',
-            'OBLIGATIONS',
-            'TARGETS',
+            'INVENTORY',
+            'INVENTORY.ITEM_RENTALS',
+            'HOUSING',
+            'PROJECTS_TASKS',
+            'PROJECTS_TASKS.EXPENSE_CLAIMS',
+            'TIME_ATTENDANCE',
+            'TICKETING',
+            'WORKFORCE_HR',
+            'DEVELOPER_API',
         ] as const) {
-            expect(business).toContain(k);
+            expect(def(k)).toMatchObject({ defaultPersonal: false, defaultBusiness: false });
         }
     });
 
@@ -158,10 +206,8 @@ describe('graph helpers', () => {
             'CASHBOOKS.SHARED_ENTRIES',
             'CASHBOOKS.RECEIPTS',
         ]);
-        expect(getChildFeatureKeys('INVENTORY')).toEqual([
-            'INVENTORY.STOCK_TRANSFERS',
-            'INVENTORY.ITEM_RENTALS',
-        ]);
+        expect(getChildFeatureKeys('INVENTORY')).toEqual(['INVENTORY.STOCK_TRANSFERS']);
+        expect(getChildFeatureKeys('PROJECTS_TASKS')).toEqual([]);
         expect(getChildFeatureKeys('HOUSING')).toEqual([]);
     });
 

@@ -24,7 +24,7 @@ import {
     createUser,
     createWorkspace,
 } from '../factories';
-import { FEATURE_CATALOG, FEATURE_KEYS } from '../../core/features/feature-catalog';
+import { FEATURE_CATALOG, FEATURE_KEYS, type FeatureKeyId } from '../../core/features/feature-catalog';
 import { FeatureBootstrapService } from '../../core/features/feature-bootstrap.service';
 import { FeatureResolverService } from '../../core/features/feature-resolver.service';
 import { backfillWorkspaceFeatures } from '../../core/features/feature-backfill';
@@ -96,6 +96,14 @@ const catalogDefaults = (type: 'PERSONAL' | 'BUSINESS') =>
                 (type === 'PERSONAL' ? d.defaultPersonal : d.defaultBusiness),
         ]),
     );
+
+/** What 0043 seeded differently from today's catalog; 0044 changes these. */
+const CATALOG_BEFORE_0044: Partial<Record<FeatureKeyId, Record<string, unknown>>> = {
+    INVOICING: { default_business: true },
+    ACCOUNTING: { default_business: true },
+    'INVENTORY.ITEM_RENTALS': { parent_key: 'INVENTORY' },
+    'PROJECTS_TASKS.EXPENSE_CLAIMS': { parent_key: 'PROJECTS_TASKS' },
+};
 
 // ─── Migration 0043 ─────────────────────────────────────────────────────────
 
@@ -184,6 +192,8 @@ describe('migration 0043_dynamic_feature_control', () => {
                 );
                 expect(platform).toHaveLength(21);
                 const byKey = new Map(platform.map((p) => [p.key, p]));
+                // 0043 seeded the catalog as it was then; 0044 brings it to
+                // today's (asserted in the 0044 tests).
                 for (const d of FEATURE_CATALOG) {
                     expect(byKey.get(d.key), d.key).toEqual({
                         key: d.key,
@@ -195,6 +205,7 @@ describe('migration 0043_dynamic_feature_control', () => {
                         default_personal: d.defaultPersonal,
                         default_business: d.defaultBusiness,
                         min_plan: 'FREE',
+                        ...CATALOG_BEFORE_0044[d.key],
                     });
                 }
 
@@ -367,7 +378,9 @@ describe('backfillWorkspaceFeatures', () => {
         });
         expect(shopRows.TICKETING).toMatchObject({ enabled: true, source: 'MIGRATION_DATA' });
         expect(shopRows.HOUSING).toMatchObject({ enabled: false, source: 'DEFAULT' });
-        expect(shopRows.INVOICING).toMatchObject({ enabled: true, source: 'DEFAULT' });
+        // Invoicing is optional for a business since 0044: off unless its data says otherwise.
+        expect(shopRows.INVOICING).toMatchObject({ enabled: false, source: 'DEFAULT' });
+        expect(shopRows.OBLIGATIONS).toMatchObject({ enabled: true, source: 'DEFAULT' });
         expect(await isTicketingEnabled(testPrisma, shop.id)).toBe(true);
 
         const personalRows = await featureRows(personal.id);
