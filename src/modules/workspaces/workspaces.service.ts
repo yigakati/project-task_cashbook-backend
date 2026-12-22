@@ -40,6 +40,7 @@ import {
     duplicateWorkspaceNameError,
     isBusinessNameConflict,
 } from './workspace-name';
+import { WORKSPACE_LOGO_INCLUDE, withWorkspaceLogo } from './workspace-logo';
 
 @injectable()
 export class WorkspacesService {
@@ -51,8 +52,9 @@ export class WorkspacesService {
 
     /**
      * Every workspace the user owns or belongs to, each with
-     * `resolvedFeatures` (every catalog feature as THIS caller sees it) and
-     * the legacy `features` list older clients still read.
+     * `resolvedFeatures` (every catalog feature as THIS caller sees it), the
+     * legacy `features` list older clients still read, and the workspace's
+     * `logoUrl` and `accentColor` for the workspace switchers.
      *
      * All workspaces are resolved together — one cached platform read and at
      * most one plan query — never once per workspace.
@@ -71,7 +73,7 @@ export class WorkspacesService {
         const hydrate = <W extends (typeof owned)[number] | (typeof member)[number]>(w: W) => {
             const resolvedFeatures = resolved.get(w.id)!;
             return {
-                ...w,
+                ...withWorkspaceLogo(w),
                 // Legacy clients read this list: derive it from the same
                 // resolution so the two can never disagree for this caller.
                 features: toLegacyFeatureList(w.features, resolvedFeatures),
@@ -87,7 +89,7 @@ export class WorkspacesService {
         if (!workspace || !workspace.isActive) {
             throw new NotFoundError('Workspace');
         }
-        return workspace;
+        return withWorkspaceLogo(workspace);
     }
 
     /**
@@ -215,7 +217,12 @@ export class WorkspacesService {
                 },
             });
 
-            return ws;
+            // Read back last: the quick-setup cards above may have set an accent.
+            const branding = await tx.workspace.findUniqueOrThrow({
+                where: { id: ws.id },
+                select: WORKSPACE_LOGO_INCLUDE,
+            });
+            return { ...ws, ...branding };
         }).catch((error: unknown) => {
             // Two creates racing past the check: the unique index decides.
             if (isBusinessNameConflict(error)) throw duplicateWorkspaceNameError(dto.name);
@@ -226,7 +233,7 @@ export class WorkspacesService {
             workspace.id,
             actor,
         );
-        return { ...workspace, resolvedFeatures };
+        return { ...withWorkspaceLogo(workspace), resolvedFeatures };
     }
 
     /** The wizard's selection, validated by the pure planner, as saved rows. */
@@ -399,7 +406,7 @@ export class WorkspacesService {
             },
         });
 
-        return updated;
+        return withWorkspaceLogo(updated);
     }
 
     async deleteWorkspace(workspaceId: string, userId: string) {

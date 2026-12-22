@@ -1,6 +1,7 @@
 import { injectable, inject } from 'tsyringe';
 import { PrismaClient } from '@prisma/client';
 import { WorkspaceType, WorkspaceRole } from '../../core/types';
+import { WORKSPACE_LOGO_INCLUDE } from './workspace-logo';
 
 /** What hydration needs per row: the resolver's inputs plus the legacy list's. */
 const WORKSPACE_LIST_FEATURE_SELECT = {
@@ -22,6 +23,7 @@ export class WorkspacesRepository {
                 owner: {
                     select: { id: true, email: true, firstName: true, lastName: true },
                 },
+                ...WORKSPACE_LOGO_INCLUDE,
                 _count: { select: { members: true, cashbooks: true } },
             },
         });
@@ -49,6 +51,7 @@ export class WorkspacesRepository {
                     // service can resolve every workspace's features without
                     // another query per workspace.
                     features: { select: WORKSPACE_LIST_FEATURE_SELECT },
+                    ...WORKSPACE_LOGO_INCLUDE,
                     _count: { select: { members: true, cashbooks: true } },
                 },
             }),
@@ -61,6 +64,7 @@ export class WorkspacesRepository {
                                 select: { id: true, email: true, firstName: true, lastName: true },
                             },
                             features: { select: WORKSPACE_LIST_FEATURE_SELECT },
+                            ...WORKSPACE_LOGO_INCLUDE,
                             _count: { select: { members: true, cashbooks: true } },
                         },
                     },
@@ -105,6 +109,7 @@ export class WorkspacesRepository {
                 owner: {
                     select: { id: true, email: true, firstName: true, lastName: true },
                 },
+                ...WORKSPACE_LOGO_INCLUDE,
                 _count: { select: { members: true, cashbooks: true } },
             },
         });
