@@ -6,6 +6,7 @@ import { PlatformService } from './platform.service';
 import { PlatformSettingsService } from './platform-settings.service';
 import { gbToBytes } from '../storage/storage-quota.service';
 import { AuthenticatedRequest } from '../../core/types';
+import type { PlatformAnalyticsRange } from './platform.dto';
 
 const page = (v: unknown) => Math.max(1, Number(v) || 1);
 const limit = (v: unknown) => Math.min(100, Math.max(1, Number(v) || 20));
@@ -21,6 +22,15 @@ export class PlatformController {
         try {
             const data = await this.service.getStats();
             res.status(StatusCodes.OK).json({ success: true, message: 'Platform stats', data });
+        } catch (error) {
+            next(error);
+        }
+    }
+
+    async getAnalytics(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+        try {
+            const data = await this.service.getAnalytics(req.query.range as PlatformAnalyticsRange);
+            res.status(StatusCodes.OK).json({ success: true, message: 'Platform analytics', data });
         } catch (error) {
             next(error);
         }

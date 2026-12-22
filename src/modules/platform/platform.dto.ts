@@ -51,6 +51,14 @@ export type WorkspaceFeatureOverrideDto = z.infer<typeof workspaceFeatureOverrid
 export type UpdatePlatformFeatureDto = z.infer<typeof updatePlatformFeatureSchema>;
 export type SetWorkspaceFeatureDto = z.infer<typeof legacySetWorkspaceFeatureSchema>;
 
+/** GET /platform/analytics — how far back the trends and growth figures look. */
+export const platformAnalyticsQuerySchema = z.object({
+    range: z.enum(['7d', '30d', '90d']).default('30d'),
+});
+
+export type PlatformAnalyticsQueryDto = z.infer<typeof platformAnalyticsQuerySchema>;
+export type PlatformAnalyticsRange = PlatformAnalyticsQueryDto['range'];
+
 /**
  * Appointing or revoking a referral agent.
  *

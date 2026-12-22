@@ -9,10 +9,21 @@ import { PrismaClient, ReferralStatus } from '@prisma/client';
 import { superAdminEmails } from '../../config';
 import { AppError, NotFoundError } from '../../core/errors/AppError';
 import { AuditAction, WorkspaceType } from '../../core/types';
-import type { FeatureKeyId } from '../../core/features/feature-catalog';
+import { type FeatureKeyId, isValidFeatureKey } from '../../core/features/feature-catalog';
 import { LEGACY_FEATURE_SELECT, toLegacyFeatureList } from '../../core/authz/workspace-features';
 import { logger } from '../../utils/logger';
 import { generateUniqueReferralCode } from '../referrals/referrals.helpers';
+import { AccountDeletionService } from '../account-deletion/account-deletion.service';
+import { StorageQuotaService } from '../storage/storage-quota.service';
+import { SupportService } from '../support/support.service';
+import { WORKSPACE_LOGO_INCLUDE, withWorkspaceLogo } from '../workspaces/workspace-logo';
+import {
+    type FeatureRowGroup,
+    type PlatformAnalytics,
+    analyticsWindow,
+    moduleAdoption,
+} from './platform-analytics';
+import type { PlatformAnalyticsRange } from './platform.dto';
 
 export interface SuperAdminReconciliation {
     promoted: string[];
@@ -22,7 +33,12 @@ export interface SuperAdminReconciliation {
 
 @injectable()
 export class PlatformService {
-    constructor(@inject('PrismaClient') private prisma: PrismaClient) { }
+    constructor(
+        @inject('PrismaClient') private prisma: PrismaClient,
+        private storageQuota: StorageQuotaService,
+        private support: SupportService,
+        private accountDeletion: AccountDeletionService,
+    ) { }
 
     /**
      * Make the database agree with SUPER_ADMIN_EMAILS.
@@ -142,6 +158,220 @@ export class PlatformService {
         };
     }
 
+    /**
+     * The Platform Overview: totals, growth against the preceding window of
+     * the same length, daily trends, sign-up methods, module adoption and the
+     * queues waiting for a superadmin.
+     *
+     * A fixed number of aggregate queries, all at once, however many users or
+     * workspaces there are. Totals count the same rows as `getStats`, and each
+     * queue is counted by the service that owns it, so this page cannot
+     * disagree with the pages it links to.
+     *
+     * "Posted in range" goes by when an entry was recorded, not the date
+     * written on it: it measures activity, and entries can be back-dated.
+     */
+    async getAnalytics(range: PlatformAnalyticsRange): Promise<PlatformAnalytics> {
+        const now = new Date();
+        const { previousStart, start, lastDay, end } = analyticsWindow(range, now);
+
+        const [
+            [users],
+            [workspaces],
+            activeCashbooks,
+            [entries],
+            journalEntries,
+            [storage],
+            series,
+            providers,
+            platformFeatures,
+            featureRows,
+            pendingStorageRequests,
+            openSupportMessages,
+            deletionsNeedingAttention,
+        ] = await Promise.all([
+            this.prisma.$queryRaw<
+                Array<{
+                    total: bigint;
+                    active: bigint;
+                    verified: bigint;
+                    new_in_range: bigint;
+                    previous_range: bigint;
+                }>
+            >`
+                SELECT COUNT(*) AS total,
+                       COUNT(*) FILTER (WHERE is_active) AS active,
+                       COUNT(*) FILTER (WHERE email_verified) AS verified,
+                       COUNT(*) FILTER (WHERE created_at >= ${start}::date AND created_at < ${end}::date) AS new_in_range,
+                       COUNT(*) FILTER (WHERE created_at >= ${previousStart}::date AND created_at < ${start}::date) AS previous_range
+                FROM users
+                WHERE deleted_at IS NULL`,
+            this.prisma.$queryRaw<
+                Array<{
+                    personal: bigint;
+                    business: bigint;
+                    new_in_range: bigint;
+                    previous_range: bigint;
+                }>
+            >`
+                SELECT COUNT(*) FILTER (WHERE type = 'PERSONAL') AS personal,
+                       COUNT(*) FILTER (WHERE type = 'BUSINESS') AS business,
+                       COUNT(*) FILTER (WHERE created_at >= ${start}::date AND created_at < ${end}::date) AS new_in_range,
+                       COUNT(*) FILTER (WHERE created_at >= ${previousStart}::date AND created_at < ${start}::date) AS previous_range
+                FROM workspaces
+                WHERE is_active`,
+            this.prisma.cashbook.count({ where: { isActive: true } }),
+            this.prisma.$queryRaw<
+                Array<{
+                    posted: bigint;
+                    reversed: bigint;
+                    posted_in_range: bigint;
+                    previous_range: bigint;
+                }>
+            >`
+                SELECT COUNT(*) FILTER (WHERE status = 'POSTED') AS posted,
+                       COUNT(*) FILTER (WHERE status = 'REVERSED') AS reversed,
+                       COUNT(*) FILTER (WHERE status = 'POSTED' AND created_at >= ${start}::date AND created_at < ${end}::date) AS posted_in_range,
+                       COUNT(*) FILTER (WHERE status = 'POSTED' AND created_at >= ${previousStart}::date AND created_at < ${start}::date) AS previous_range
+                FROM entries`,
+            this.prisma.journalEntry.count(),
+            // The same files `listWorkspaceUsage` counts, added up.
+            this.prisma.$queryRaw<Array<{ used_bytes: bigint }>>`
+                SELECT (
+                    COALESCE((
+                        SELECT SUM(a.file_size)
+                        FROM attachments a
+                        JOIN workspaces w ON w.id = a.workspace_id
+                        WHERE a.is_deleted = false AND w.is_active
+                    ), 0)
+                    + COALESCE((
+                        SELECT SUM(COALESCE(s.logo_size, 0)::bigint + COALESCE(s.artwork_size, 0))
+                        FROM invoice_settings s
+                        JOIN workspaces w ON w.id = s.workspace_id
+                        WHERE w.is_active
+                    ), 0)
+                )::bigint AS used_bytes`,
+            this.prisma.$queryRaw<
+                Array<{
+                    date: string;
+                    new_users: number;
+                    new_workspaces: number;
+                    posted_entries: number;
+                }>
+            >`
+                WITH days AS (
+                    SELECT generate_series(
+                        ${start}::date::timestamp, ${lastDay}::date::timestamp, interval '1 day'
+                    )::date AS day
+                ),
+                daily_users AS (
+                    SELECT created_at::date AS day, COUNT(*) AS n
+                    FROM users
+                    WHERE deleted_at IS NULL AND created_at >= ${start}::date AND created_at < ${end}::date
+                    GROUP BY 1
+                ),
+                daily_workspaces AS (
+                    SELECT created_at::date AS day, COUNT(*) AS n
+                    FROM workspaces
+                    WHERE is_active AND created_at >= ${start}::date AND created_at < ${end}::date
+                    GROUP BY 1
+                ),
+                daily_entries AS (
+                    SELECT created_at::date AS day, COUNT(*) AS n
+                    FROM entries
+                    WHERE status = 'POSTED' AND created_at >= ${start}::date AND created_at < ${end}::date
+                    GROUP BY 1
+                )
+                SELECT to_char(d.day, 'YYYY-MM-DD') AS date,
+                       COALESCE(u.n, 0)::int AS new_users,
+                       COALESCE(w.n, 0)::int AS new_workspaces,
+                       COALESCE(e.n, 0)::int AS posted_entries
+                FROM days d
+                LEFT JOIN daily_users u ON u.day = d.day
+                LEFT JOIN daily_workspaces w ON w.day = d.day
+                LEFT JOIN daily_entries e ON e.day = d.day
+                ORDER BY d.day`,
+            this.prisma.user.groupBy({
+                by: ['provider'],
+                where: { deletedAt: null },
+                _count: { _all: true },
+            }),
+            this.prisma.platformFeature.findMany(),
+            this.prisma.$queryRaw<
+                Array<Omit<FeatureRowGroup, 'count'> & { count: bigint }>
+            >`
+                SELECT wf.feature_key AS "featureKey",
+                       w.type::text AS type,
+                       wf.enabled,
+                       wf.admin_override::text AS "adminOverride",
+                       COUNT(*) AS count
+                FROM workspace_features wf
+                JOIN workspaces w ON w.id = wf.workspace_id
+                WHERE w.is_active
+                GROUP BY wf.feature_key, w.type, wf.enabled, wf.admin_override`,
+            this.storageQuota.pendingRequestCount(),
+            this.support.openCount(),
+            this.accountDeletion.attentionCount(),
+        ]);
+
+        const personal = Number(workspaces.personal);
+        const business = Number(workspaces.business);
+
+        return {
+            range,
+            generatedAt: now.toISOString(),
+            summary: {
+                users: {
+                    total: Number(users.total),
+                    active: Number(users.active),
+                    verified: Number(users.verified),
+                    newInRange: Number(users.new_in_range),
+                    previousRange: Number(users.previous_range),
+                },
+                workspaces: {
+                    total: personal + business,
+                    personal,
+                    business,
+                    newInRange: Number(workspaces.new_in_range),
+                    previousRange: Number(workspaces.previous_range),
+                },
+                cashbooks: { active: activeCashbooks },
+                entries: {
+                    posted: Number(entries.posted),
+                    reversed: Number(entries.reversed),
+                    postedInRange: Number(entries.posted_in_range),
+                    previousRange: Number(entries.previous_range),
+                },
+                ledger: { journalEntries },
+                storage: { usedBytes: Number(storage.used_bytes) },
+            },
+            series: series.map((d) => ({
+                date: d.date,
+                newUsers: d.new_users,
+                newWorkspaces: d.new_workspaces,
+                postedEntries: d.posted_entries,
+            })),
+            authProviders: providers
+                .map((p) => ({ provider: p.provider as string, count: p._count._all }))
+                .sort((a, b) => b.count - a.count || a.provider.localeCompare(b.provider)),
+            moduleAdoption: moduleAdoption(
+                new Map(platformFeatures.map((f) => [f.key, f])),
+                featureRows.map((r) => ({ ...r, count: Number(r.count) })),
+                { PERSONAL: personal, BUSINESS: business },
+            ),
+            attention: {
+                pendingStorageRequests,
+                openSupportMessages,
+                deletionsNeedingAttention,
+                // Only rows the Features page lists: one for a key no longer
+                // in the catalog has nothing there to act on.
+                rolledBackFeatures: platformFeatures.filter(
+                    (f) => f.lifecycle === 'ROLLED_BACK' && isValidFeatureKey(f.key),
+                ).length,
+            },
+        };
+    }
+
     async listUsers(params: { page: number; limit: number; search?: string }) {
         const skip = (params.page - 1) * params.limit;
         // Deleted accounts are anonymised tombstones, not users; they are
@@ -230,6 +460,7 @@ export class PlatformService {
                     isActive: true, createdAt: true,
                     revenueBasis: true, inventoryValuation: true,
                     features: { select: LEGACY_FEATURE_SELECT },
+                    ...WORKSPACE_LOGO_INCLUDE,
                     owner: { select: { id: true, email: true, firstName: true, lastName: true } },
                     _count: {
                         select: { members: true, cashbooks: true, accounts: true, journalEntries: true },
@@ -243,7 +474,7 @@ export class PlatformService {
 
         return {
             data: data.map((w) => ({
-                ...w,
+                ...withWorkspaceLogo(w),
                 features: toLegacyFeatureList(w.features),
                 featureOverrides: w.features
                     .filter((f) => f.adminOverride !== 'NONE')

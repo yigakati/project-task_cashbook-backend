@@ -9,6 +9,7 @@ import { requireSuperAdmin } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
 import {
+    platformAnalyticsQuerySchema,
     setWorkspaceFeatureSchema,
     setReferralAgentSchema,
     updatePlatformFeatureSchema,
@@ -25,6 +26,11 @@ router.use(authenticate as any);
 router.use(requireSuperAdmin() as any);
 
 router.get('/stats', controller.getStats.bind(controller) as any);
+router.get(
+    '/analytics',
+    validate(platformAnalyticsQuerySchema, 'query'),
+    controller.getAnalytics.bind(controller) as any,
+);
 
 router.get('/users', controller.listUsers.bind(controller) as any);
 router.patch('/users/:userId/toggle-status', controller.toggleUserStatus.bind(controller) as any);
