@@ -37,7 +37,7 @@ function buildNotificationContent(job: Job<NotificationJobData>): { title: strin
         case NotificationType.TASK_DUE_SOON:
             return {
                 title: 'Task Due Soon',
-                body: `"${taskTitle ?? 'A task'}" is due within 24 hours`,
+                body: `"${taskTitle ?? 'A task'}" is due today or tomorrow`,
             };
         case NotificationType.TASK_OVERDUE:
             return {

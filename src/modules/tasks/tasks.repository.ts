@@ -1,5 +1,7 @@
 import { injectable, inject } from 'tsyringe';
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, TaskStatus } from '@prisma/client';
+import { taskDueBounds } from '../../core/time/task-due';
+import { clockFor } from '../../core/time/workspace-clock';
 import { TaskQueryDto } from './tasks.dto';
 
 const TASK_INCLUDE = {
@@ -36,7 +38,6 @@ export class TasksRepository {
         const sortBy    = ALLOWED_SORT_FIELDS.has(opts.sortBy as string) ? (opts.sortBy as string) : 'createdAt';
         const sortOrder = opts.sortOrder === 'asc' ? 'asc' : 'desc';
         const skip      = (page - 1) * limit;
-        const now       = new Date();
 
         const { projectId, status, priority, assigneeId, isOverdue, search } = opts;
 
@@ -51,7 +52,12 @@ export class TasksRepository {
         if (projectId !== undefined) where.projectId = projectId;
         if (status) where.status = status;
         if (priority) where.priority = priority;
-        if (isOverdue) where.dueDate = { lt: now };
+        if (isOverdue) {
+            // Before today where the workspace is, and not finished.
+            const { timezone } = await clockFor(this.prisma, workspaceId);
+            where.dueDate = { lt: taskDueBounds(timezone).startOfToday };
+            where.status = { equals: status, not: TaskStatus.DONE };
+        }
         if (search) {
             const searchWhere = [
                 { title: { contains: search, mode: 'insensitive' } },
