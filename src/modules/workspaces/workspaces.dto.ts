@@ -92,5 +92,10 @@ export const updateWorkspaceSchema = z.object({
     defaultCurrency: eastAfricanCurrency.optional(),
 });
 
+export const transferOwnershipSchema = z
+    .object({ newOwnerId: z.string().uuid('Invalid newOwnerId: must be a valid UUID') })
+    .strict();
+
 export type CreateWorkspaceDto = z.infer<typeof createWorkspaceSchema>;
 export type UpdateWorkspaceDto = z.infer<typeof updateWorkspaceSchema>;
+export type TransferOwnershipDto = z.infer<typeof transferOwnershipSchema>;

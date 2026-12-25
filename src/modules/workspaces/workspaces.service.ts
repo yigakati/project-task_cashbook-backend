@@ -1,15 +1,20 @@
 import { injectable, inject } from 'tsyringe';
 import { Prisma, PrismaClient } from '@prisma/client';
 import type { z } from 'zod';
-import { WorkspacesRepository } from './workspaces.repository';
+import { WORKSPACE_LIST_INCLUDE, WorkspacesRepository } from './workspaces.repository';
 import {
     NotFoundError,
     AuthorizationError,
     AppError,
     DetailedAppError,
 } from '../../core/errors/AppError';
-import { WorkspaceType, WorkspaceRole, AuditAction } from '../../core/types';
-import { CreateWorkspaceDto, UpdateWorkspaceDto, quickSetupSchema } from './workspaces.dto';
+import { WorkspaceType, WorkspaceRole, CashbookRole, AuditAction } from '../../core/types';
+import {
+    CreateWorkspaceDto,
+    UpdateWorkspaceDto,
+    normalizeWorkspaceName,
+    quickSetupSchema,
+} from './workspaces.dto';
 import { assertSupportedBaseCurrency } from '../../core/finance';
 import { config } from '../../config';
 import { businessWorkspaceLimit, ownedBusinessWorkspaces, planOf } from '../../core/billing/entitlements';
@@ -21,7 +26,7 @@ import {
 } from '../../core/ledger/coa.seed';
 import { seedDefaultWorkspaceFeatures } from '../../core/features/workspace-feature-seed';
 import { FeatureResolverService } from '../../core/features/feature-resolver.service';
-import type { FeatureActor } from '../../core/features/feature-resolution';
+import type { FeatureActor, ResolvedFeatureMap } from '../../core/features/feature-resolution';
 import type { FeatureKeyId } from '../../core/features/feature-catalog';
 import { planSetupSelection } from '../../core/features/feature-toggle';
 import { provisionTicketDeskWithin } from '../ticketing/ticketing-config.service';
@@ -39,8 +44,23 @@ import {
     assertBusinessNameAvailable,
     duplicateWorkspaceNameError,
     isBusinessNameConflict,
+    isBusinessNameTaken,
+    newOwnerHasWorkspaceNameError,
 } from './workspace-name';
 import { WORKSPACE_LOGO_INCLUDE, withWorkspaceLogo } from './workspace-logo';
+
+type ListedWorkspace = Awaited<ReturnType<WorkspacesRepository['findUserWorkspaces']>>['owned'][number];
+
+/** A workspace as the list returns it: its logo, and its features as this caller sees them. */
+function hydrateListed<W extends ListedWorkspace>(workspace: W, resolvedFeatures: ResolvedFeatureMap) {
+    return {
+        ...withWorkspaceLogo(workspace),
+        // Legacy clients read this list: derive it from the same resolution
+        // so the two can never disagree for this caller.
+        features: toLegacyFeatureList(workspace.features, resolvedFeatures),
+        resolvedFeatures,
+    };
+}
 
 @injectable()
 export class WorkspacesService {
@@ -70,16 +90,7 @@ export class WorkspacesService {
         // lists; resolve each one once.
         const unique = [...new Map([...owned, ...member].map((w) => [w.id, w])).values()];
         const resolved = await this.featureResolver.resolveForWorkspaces(unique, { userId, isSuperAdmin });
-        const hydrate = <W extends (typeof owned)[number] | (typeof member)[number]>(w: W) => {
-            const resolvedFeatures = resolved.get(w.id)!;
-            return {
-                ...withWorkspaceLogo(w),
-                // Legacy clients read this list: derive it from the same
-                // resolution so the two can never disagree for this caller.
-                features: toLegacyFeatureList(w.features, resolvedFeatures),
-                resolvedFeatures,
-            };
-        };
+        const hydrate = <W extends ListedWorkspace>(w: W) => hydrateListed(w, resolved.get(w.id)!);
 
         return { owned: owned.map(hydrate), member: member.map(hydrate) };
     }
@@ -434,5 +445,124 @@ export class WorkspacesService {
                 resourceId: workspaceId,
             },
         });
+    }
+
+    /**
+     * Hand a business to another member. The new owner becomes OWNER and the
+     * old one stays on as ADMIN, in one transaction.
+     *
+     * Only the owner may do this; an ADMIN may not, whatever else they manage.
+     * The recipient takes the business into their own account, so their plan's
+     * limit and their own business names both apply.
+     *
+     * Returns the workspace as the caller now sees it in their list.
+     */
+    async transferOwnership(
+        workspaceId: string,
+        currentUserId: string,
+        newOwnerId: string,
+        actor: FeatureActor = { userId: currentUserId, isSuperAdmin: false },
+    ) {
+        let name = '';
+        const workspace = await this.prisma.$transaction(async (tx) => {
+            // Held to the end, so a second transfer, a rename or a deletion
+            // waits and then sees the outcome of this one.
+            await tx.$queryRaw`SELECT id FROM workspaces WHERE id = ${workspaceId}::uuid FOR NO KEY UPDATE`;
+            const current = await tx.workspace.findUnique({
+                where: { id: workspaceId },
+                select: { name: true, type: true, ownerId: true, isActive: true },
+            });
+            if (!current || !current.isActive) throw new NotFoundError('Workspace');
+            name = current.name;
+
+            if (current.type !== WorkspaceType.BUSINESS) {
+                throw new AppError('A personal workspace cannot be transferred', 400, 'INVALID_OPERATION');
+            }
+            if (current.ownerId !== currentUserId) {
+                throw new AuthorizationError('Only the workspace owner can transfer ownership');
+            }
+            if (newOwnerId === currentUserId) {
+                throw new AppError('You already own this workspace', 400, 'INVALID_OPERATION');
+            }
+
+            // Locked too, so nobody can remove them between here and the swap.
+            await tx.$queryRaw`
+                SELECT id FROM workspace_members
+                WHERE workspace_id = ${workspaceId}::uuid AND user_id = ${newOwnerId}::uuid
+                FOR NO KEY UPDATE`;
+            const recipient = await tx.workspaceMember.findUnique({
+                where: { workspaceId_userId: { workspaceId, userId: newOwnerId } },
+                select: { user: { select: { isActive: true, deletedAt: true } } },
+            });
+            if (!recipient) {
+                throw new AppError('The new owner must be a member of this workspace', 400, 'INVALID_OPERATION');
+            }
+            if (!recipient.user.isActive || recipient.user.deletedAt) {
+                throw new AppError('The new owner must have an active account', 400, 'INVALID_OPERATION');
+            }
+
+            if (config.PLAN_LIMITS_ENFORCED) {
+                // The lock createBusinessWorkspace takes, so a business the
+                // recipient is creating right now is counted.
+                await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${`workspaces:${newOwnerId}`}, 0))`;
+                const limit = await businessWorkspaceLimit(tx, newOwnerId);
+                if (await ownedBusinessWorkspaces(tx, newOwnerId) >= limit) {
+                    throw new AppError(
+                        "The selected member has reached their plan's business workspace limit.",
+                        403,
+                        'PLAN_WORKSPACE_LIMIT',
+                    );
+                }
+            }
+            if (await isBusinessNameTaken(tx, newOwnerId, normalizeWorkspaceName(name))) {
+                throw newOwnerHasWorkspaceNameError(name);
+            }
+
+            await tx.workspace.update({ where: { id: workspaceId }, data: { ownerId: newOwnerId } });
+            await tx.workspaceMember.update({
+                where: { workspaceId_userId: { workspaceId, userId: newOwnerId } },
+                data: { role: WorkspaceRole.OWNER },
+            });
+            // Older workspaces have no membership row for their owner.
+            await tx.workspaceMember.upsert({
+                where: { workspaceId_userId: { workspaceId, userId: currentUserId } },
+                create: { workspaceId, userId: currentUserId, role: WorkspaceRole.ADMIN },
+                update: { role: WorkspaceRole.ADMIN },
+            });
+            // A role given on one book overrides the workspace role there, so an
+            // owner who had been a viewer of a book would stay locked out of it.
+            await tx.cashbookMember.updateMany({
+                where: {
+                    userId: newOwnerId,
+                    cashbook: { workspaceId },
+                    role: { not: CashbookRole.PRIMARY_ADMIN },
+                },
+                data: { role: CashbookRole.PRIMARY_ADMIN },
+            });
+
+            await tx.auditLog.create({
+                data: {
+                    userId: currentUserId,
+                    workspaceId,
+                    action: AuditAction.WORKSPACE_OWNERSHIP_TRANSFERRED,
+                    resource: 'workspace',
+                    resourceId: workspaceId,
+                    details: { fromOwnerId: currentUserId, toOwnerId: newOwnerId, workspaceName: name },
+                },
+            });
+
+            return tx.workspace.findUniqueOrThrow({
+                where: { id: workspaceId },
+                include: WORKSPACE_LIST_INCLUDE,
+            });
+        }).catch((error: unknown) => {
+            // The recipient named another business the same a moment ago: the
+            // unique index decides.
+            if (isBusinessNameConflict(error)) throw newOwnerHasWorkspaceNameError(name);
+            throw error;
+        });
+
+        const resolved = await this.featureResolver.resolveForWorkspaces([workspace], actor);
+        return hydrateListed({ ...workspace, memberRole: WorkspaceRole.ADMIN }, resolved.get(workspaceId)!);
     }
 }

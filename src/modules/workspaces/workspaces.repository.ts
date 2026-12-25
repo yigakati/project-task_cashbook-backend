@@ -12,6 +12,16 @@ const WORKSPACE_LIST_FEATURE_SELECT = {
     enabledAt: true,
 } as const;
 
+/** Everything a listed workspace carries, loaded in one query. */
+export const WORKSPACE_LIST_INCLUDE = {
+    owner: { select: { id: true, email: true, firstName: true, lastName: true } },
+    // Saved feature state, loaded with the workspace so the service can
+    // resolve every workspace's features without another query per workspace.
+    features: { select: WORKSPACE_LIST_FEATURE_SELECT },
+    ...WORKSPACE_LOGO_INCLUDE,
+    _count: { select: { members: true, cashbooks: true } },
+} as const;
+
 @injectable()
 export class WorkspacesRepository {
     constructor(@inject('PrismaClient') private prisma: PrismaClient) { }
@@ -43,32 +53,11 @@ export class WorkspacesRepository {
         const [owned, memberships] = await Promise.all([
             this.prisma.workspace.findMany({
                 where: { ownerId: userId, isActive: true },
-                include: {
-                    owner: {
-                        select: { id: true, email: true, firstName: true, lastName: true },
-                    },
-                    // Saved feature state, loaded with the workspace so the
-                    // service can resolve every workspace's features without
-                    // another query per workspace.
-                    features: { select: WORKSPACE_LIST_FEATURE_SELECT },
-                    ...WORKSPACE_LOGO_INCLUDE,
-                    _count: { select: { members: true, cashbooks: true } },
-                },
+                include: WORKSPACE_LIST_INCLUDE,
             }),
             this.prisma.workspaceMember.findMany({
                 where: { userId },
-                include: {
-                    workspace: {
-                        include: {
-                            owner: {
-                                select: { id: true, email: true, firstName: true, lastName: true },
-                            },
-                            features: { select: WORKSPACE_LIST_FEATURE_SELECT },
-                            ...WORKSPACE_LOGO_INCLUDE,
-                            _count: { select: { members: true, cashbooks: true } },
-                        },
-                    },
-                },
+                include: { workspace: { include: WORKSPACE_LIST_INCLUDE } },
             }),
         ]);
 

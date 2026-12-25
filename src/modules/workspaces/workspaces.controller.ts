@@ -85,4 +85,23 @@ export class WorkspacesController {
             next(error);
         }
     }
+
+    async transferOwnership(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+        try {
+            const actor = await requestFeatureActor(req);
+            const workspace = await this.workspacesService.transferOwnership(
+                req.params.workspaceId as string,
+                req.user.userId,
+                req.body.newOwnerId,
+                { userId: req.user.userId, isSuperAdmin: actor.isSuperAdmin },
+            );
+            res.status(StatusCodes.OK).json({
+                success: true,
+                message: 'Workspace ownership transferred successfully',
+                data: workspace,
+            });
+        } catch (error) {
+            next(error);
+        }
+    }
 }

@@ -133,3 +133,23 @@ describe('invoice routes', () => {
         expect(res.status).toBe(404);
     });
 });
+
+describe('workspace ownership transfer', () => {
+    const transfer = (id: string, body: object) =>
+        request(app)
+            .post(`/api/v1/workspaces/${id}/transfer-ownership`)
+            .set('Cookie', cookie)
+            .send(body);
+
+    it('reaches its own handler, past every router mounted under /:workspaceId', async () => {
+        const res = await transfer(workspaceId, { newOwnerId: randomUUID() });
+        expect(res.status).toBe(400);
+        expect(res.body.message).toBe('The new owner must be a member of this workspace');
+    });
+
+    it('answers 400 naming workspaceId when that is not a uuid', async () => {
+        const res = await transfer('not-a-uuid', { newOwnerId: randomUUID() });
+        expect(res.status).toBe(400);
+        expect(Object.keys(res.body.errors ?? {})).toContain('workspaceId');
+    });
+});
