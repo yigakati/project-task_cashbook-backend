@@ -9,9 +9,11 @@ const ALLOWED_SORT_FIELDS = new Set(['name', 'createdAt', 'startDate', 'endDate'
 export class ProjectsRepository {
     constructor(@inject('PrismaClient') private prisma: PrismaClient) {}
 
+    /** Each project carries `myRole`: the caller's own role in it, or null. */
     async findByWorkspaceId(
         workspaceId: string,
         opts: ProjectQueryDto,
+        viewerId: string,
         /** When set, only return projects where this user is a project member */
         memberUserId?: string,
     ) {
@@ -37,7 +39,7 @@ export class ProjectsRepository {
             ];
         }
 
-        const [projects, total] = await Promise.all([
+        const [rows, total] = await Promise.all([
             this.prisma.project.findMany({
                 where,
                 skip,
@@ -45,12 +47,17 @@ export class ProjectsRepository {
                 orderBy: { [sortBy]: sortOrder },
                 include: {
                     createdBy: { select: { id: true, firstName: true, lastName: true } },
+                    members: { where: { userId: viewerId }, select: { role: true } },
                     _count: { select: { members: true, tasks: true } },
                 },
             }),
             this.prisma.project.count({ where }),
         ]);
 
+        const projects = rows.map(({ members, ...project }) => ({
+            ...project,
+            myRole: members[0]?.role ?? null,
+        }));
         return { projects, total, page, limit };
     }
 
