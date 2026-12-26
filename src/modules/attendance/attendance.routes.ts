@@ -14,6 +14,7 @@ import {
     createScheduleSchema,
     setPresenceSchema,
     createHolidaySchema,
+    createLeaveTypeSchema,
     createLeaveRequestSchema,
     reviewLeaveSchema,
     leaveQuerySchema,
@@ -121,6 +122,16 @@ router.get('/team',
 router.get('/leave-types',
     requireWorkspaceMember(WorkspacePermission.USE_TIME_TRACKING) as any,
     controller.listLeaveTypes.bind(controller) as any);
+
+router.post('/leave-types',
+    requireWorkspaceMember(WorkspacePermission.MANAGE_ATTENDANCE) as any,
+    validate(createLeaveTypeSchema),
+    controller.createLeaveType.bind(controller) as any);
+
+router.delete('/leave-types/:leaveTypeId',
+    requireWorkspaceMember(WorkspacePermission.MANAGE_ATTENDANCE) as any,
+    validate(uuidParams('leaveTypeId'), 'params'),
+    controller.retireLeaveType.bind(controller) as any);
 
 router.get('/leave',
     requireWorkspaceMember(WorkspacePermission.USE_TIME_TRACKING) as any,

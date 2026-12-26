@@ -31,7 +31,7 @@ import { workspaceUserCan } from '../../core/authz/workspace-access';
 import { clockFor, toDateColumn, type BusinessDate } from '../../core/time/workspace-clock';
 import { resolveSchedule } from '../../core/time/schedule-resolver';
 import { notificationsQueue } from '../../config/queues';
-import type { CreateLeaveRequestDto, ReviewLeaveDto } from './attendance.dto';
+import type { CreateLeaveRequestDto, CreateLeaveTypeDto, ReviewLeaveDto } from './attendance.dto';
 
 @injectable()
 export class LeaveService {
@@ -44,8 +44,42 @@ export class LeaveService {
     async listTypes(workspaceId: string) {
         return this.prisma.leaveType.findMany({
             where: { workspaceId, isActive: true },
-            orderBy: { sortOrder: 'asc' },
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
         });
+    }
+
+    /**
+     * Add a kind of leave, or bring back one that was removed.
+     *
+     * The code is the name without its capitals, spacing and punctuation, so
+     * "Sick leave" and "sick-leave" are the same one.
+     */
+    async createType(workspaceId: string, dto: CreateLeaveTypeDto) {
+        const code = dto.name.toUpperCase().replace(/[^\p{L}\p{N}]+/gu, '_');
+        const exists = () => new AppError('There is already a kind of leave with that name.', 409, 'LEAVE_TYPE_EXISTS');
+
+        const known = await this.prisma.leaveType.findFirst({
+            where: { workspaceId, OR: [{ code }, { name: dto.name }] },
+            orderBy: { isActive: 'desc' },
+        });
+        if (known?.isActive) throw exists();
+        try {
+            return known
+                ? await this.prisma.leaveType.update({ where: { id: known.id }, data: { ...dto, isActive: true } })
+                : await this.prisma.leaveType.create({ data: { ...dto, workspaceId, code } });
+        } catch (error: any) {
+            if (error?.code === 'P2002') throw exists();
+            throw error;
+        }
+    }
+
+    /** Closed to new requests, and kept: those already made still point at it. */
+    async retireType(leaveTypeId: string, workspaceId: string) {
+        const { count } = await this.prisma.leaveType.updateMany({
+            where: { id: leaveTypeId, workspaceId, isActive: true },
+            data: { isActive: false },
+        });
+        if (count === 0) throw new NotFoundError('Leave type');
     }
 
     // ─── Requesting ───────────────────────────────────────────
