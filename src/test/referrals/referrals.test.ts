@@ -20,6 +20,7 @@ import { PlatformService } from '../../modules/platform/platform.service';
 import { ReferralsService } from '../../modules/referrals/referrals.service';
 import { attributeReferral, markReferralVerified } from '../../modules/referrals/referrals.helpers';
 import { AuthService } from '../../modules/auth/auth.service';
+import { UsersService } from '../../modules/users/users.service';
 import { AuditAction } from '../../core/types';
 
 const platform = () => resolveService(PlatformService);
@@ -268,6 +269,25 @@ describe('who can see the figures', () => {
         await expect(
             referrals().getAgentOverview(ws.id, agentUser.id),
         ).rejects.toMatchObject({ statusCode: 404 });
+    });
+
+    it('says on the profile who has a section, so that nobody else has to ask and be refused', async () => {
+        const profile = (userId: string) => resolveService(UsersService).getProfile(userId);
+        const admin = await createUser({ email: `s7-${randomUUID()}@test.local` });
+        const { agentUser } = await appointAgent(admin.id);
+
+        const own = await profile(agentUser.id);
+        expect(own.isReferralAgent).toBe(true);
+        expect(own).not.toHaveProperty('referralAgent');
+        expect((await profile(admin.id)).isReferralAgent).toBe(false);
+
+        const renamed = await resolveService(UsersService).updateProfile(agentUser.id, { firstName: 'New' });
+        expect(renamed.isReferralAgent).toBe(true);
+
+        await platform().setReferralAgent({
+            targetUserId: agentUser.id, actorId: admin.id, isActive: false,
+        });
+        expect((await profile(agentUser.id)).isReferralAgent).toBe(false);
     });
 });
 
