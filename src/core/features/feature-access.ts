@@ -181,6 +181,26 @@ export async function assertWorkspaceFeature(
 }
 
 /**
+ * For something one person does that writes into ANOTHER party's workspace:
+ * accepting a loan or a rental contract puts it on the proposer's books too,
+ * so the proposer must still have the feature.
+ *
+ * `message` speaks to the person acting. Their own workspace has nothing to do
+ * with it, and why the other party lost the feature is not theirs to know, so
+ * the actual reason is not passed on.
+ */
+export async function assertCounterpartyFeature(
+    counterparty: { workspaceId: string; userId: string },
+    key: FeatureKeyId,
+    message: string,
+    db: DbClient,
+): Promise<void> {
+    const { enabled } = await checkWorkspaceFeature(counterparty.workspaceId, key, counterparty.userId, { db });
+    if (enabled) return;
+    throw new FeatureDisabledError(message, { feature: key, reason: 'WORKSPACE_DISABLED', statusMessage: null });
+}
+
+/**
  * Throw if a feature is globally withdrawn for this caller — person-scoped
  * routes (tenant portal, shared-entry inbox, peer-link inbox, agreements)
  * that answer to the platform kill-switch rather than any workspace toggle.

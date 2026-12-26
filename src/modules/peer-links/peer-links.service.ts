@@ -17,6 +17,7 @@ import {
     ensureOrAutoUnlockFeature,
     previewAutoUnlockForWorkspaces,
 } from '../../core/features/auto-unlock';
+import { assertCounterpartyFeature } from '../../core/features/feature-access';
 import { WORKSPACE_FEATURE_RESOLVE_SELECT } from '../../core/features/feature-resolver.service';
 import { NotificationsService, NotificationJobData } from '../notifications/notifications.service';
 import {
@@ -208,6 +209,14 @@ export class PeerLinksService {
             if (!initiatorBook.isActive) {
                 throw new AppError('The initiator\'s book is no longer active', 400, 'BOOK_INACTIVE');
             }
+            // The loan goes on their books as well as the accepter's.
+            await assertCounterpartyFeature(
+                { workspaceId: initiatorBook.workspaceId, userId: pending.initiatorUserId },
+                'OBLIGATIONS.PEER_LINKS',
+                'The person who sent this loan can no longer use Peer loans in that workspace, '
+                    + 'so it cannot be accepted. You can decline it.',
+                tx,
+            );
 
             // Atomically auto-unlock OBLIGATIONS + OBLIGATIONS.PEER_LINKS inside
             // this transaction when disabled and allowed by platform/override/RBAC
@@ -804,28 +813,6 @@ export class PeerLinksService {
             where: { entryId: args.entryId, status: { in: ['PENDING', 'CONFIRMED'] } },
             data: { status: 'CANCELLED', respondedAt: new Date() },
         });
-    }
-
-    // ─── User lookup ─────────────────────────────────────
-    /**
-     * Exact-email user lookup for the peer link form. Returns the bare minimum
-     * needed to address a proposal — never a search surface, and no existence
-     * oracle beyond what addressing a proposal already requires.
-     */
-    async lookupUserByEmail(email: string) {
-        const user = await this.prisma.user.findUnique({
-            where: { email: email.toLowerCase() },
-            select: { id: true, firstName: true, lastName: true, email: true, isActive: true },
-        });
-        if (!user || !user.isActive) {
-            throw new AppError('No active user found with that email', 404, 'USER_NOT_FOUND');
-        }
-        return {
-            id: user.id,
-            firstName: user.firstName,
-            lastName: user.lastName,
-            email: user.email,
-        };
     }
 
     // ─── Workspace-wide obligations (new page) ───────────

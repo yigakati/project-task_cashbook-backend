@@ -10,6 +10,7 @@ import { injectable, inject } from 'tsyringe';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { AppError, NotFoundError, ConflictError } from '../../core/errors/AppError';
 import { AuditAction } from '../../core/types';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
 import { toDecimal } from '../../core/finance/money';
 import { toDateColumn } from '../../core/time/workspace-clock';
 import { provisionWorkspaceAccounting, ensureCashbookLedgerAccount } from '../../core/ledger/coa.seed';
@@ -308,7 +309,17 @@ export class TicketingConfigService {
 
     // ─── Offers ───────────────────────────────────────
 
+    /**
+     * An offer for card holders is a Memberships capability, even though it is
+     * kept with the other offers. Deleting one stays possible without it.
+     */
+    private async assertOfferTypeAllowed(workspaceId: string, userId: string, type: string) {
+        if (type !== 'MEMBERSHIP') return;
+        await assertWorkspaceFeature(workspaceId, 'TICKETING.MEMBERSHIPS', userId, { db: this.prisma });
+    }
+
     async createDiscountRule(workspaceId: string, userId: string, dto: CreateDiscountRuleDto) {
+        await this.assertOfferTypeAllowed(workspaceId, userId, dto.type);
         if (dto.sessionId) await this.assertBelongs('ticketSession', dto.sessionId, workspaceId);
         if (dto.membershipTierId) {
             await this.assertBelongs('membershipTier', dto.membershipTierId, workspaceId);
@@ -337,6 +348,11 @@ export class TicketingConfigService {
         workspaceId: string, ruleId: string, userId: string, dto: UpdateDiscountRuleDto,
     ) {
         await this.assertBelongs('ticketDiscountRule', ruleId, workspaceId);
+        const { type } = await this.prisma.ticketDiscountRule.findUniqueOrThrow({
+            where: { id: ruleId },
+            select: { type: true },
+        });
+        await this.assertOfferTypeAllowed(workspaceId, userId, type);
         const rule = await this.prisma.ticketDiscountRule.update({
             where: { id: ruleId },
             data: {

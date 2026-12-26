@@ -423,15 +423,6 @@ describe('peer link listing and lookup', () => {
         expect(asEve.data).toHaveLength(0);
     });
 
-    it('lookup finds a user by exact email only', async () => {
-        const f = await fixture();
-        const found = await peerLinks().lookupUserByEmail(f.bob.email);
-        expect(found.id).toBe(f.bob.id);
-
-        await expect(peerLinks().lookupUserByEmail('nope@test.local'))
-            .rejects.toMatchObject({ code: 'USER_NOT_FOUND' });
-    });
-
     it('acceptable cashbooks answer empty once the link is decided, not a 400', async () => {
         const f = await fixture();
         const { accepted } = await acceptedLoan(f);

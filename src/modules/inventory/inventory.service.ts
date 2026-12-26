@@ -17,6 +17,7 @@ import {
     AnalyticsQueryDto,
 } from './inventory.dto';
 import { assertSameCurrency, normalizeCurrency } from '../../core/finance';
+import { checkWorkspaceFeature } from '../../core/features/feature-access';
 
 // Stock-in transaction types (increase quantityOnHand)
 const STOCK_IN_TYPES: InventoryTransactionType[] = [
@@ -87,6 +88,13 @@ export class InventoryService {
             );
         }
 
+        // The product is an optional extra on the item. With the catalogue off
+        // the item is still created, just without one: refusing here would stop
+        // installed apps, which ask for it by default, from adding stock at all.
+        const createProductService =
+            dto.createProductService &&
+            (await checkWorkspaceFeature(workspaceId, 'INVOICING.CATALOG', userId)).enabled;
+
         return this.prisma.$transaction(async (tx) => {
             const item = await tx.inventoryItem.create({
                 data: {
@@ -114,7 +122,7 @@ export class InventoryService {
             });
 
             let productServiceId: string | null = null;
-            if (dto.createProductService) {
+            if (createProductService) {
                 const productServiceType = dto.productServiceType
                     || (dto.commercialMode === 'RENT_ONLY' ? 'SERVICE' : 'PRODUCT');
                 if (dto.commercialMode !== 'RENT_ONLY' && productServiceType === 'SERVICE') {

@@ -72,6 +72,18 @@ interface CalculatedItem {
     rentalPeriodCount?: number | null;
 }
 
+/** What moving the stock on these lines takes: Item rentals to hire it out, Inventory to sell it. */
+function stockFeaturesOf(
+    items: ReadonlyArray<{ inventoryItemId?: string | null; lineType?: string | null }>,
+): Set<FeatureKeyId> {
+    const needed = new Set<FeatureKeyId>();
+    for (const item of items) {
+        if (item.lineType === 'RENTAL') needed.add('INVENTORY.ITEM_RENTALS');
+        else if (item.inventoryItemId) needed.add('INVENTORY');
+    }
+    return needed;
+}
+
 @injectable()
 export class InvoicingService {
     constructor(
@@ -447,6 +459,10 @@ export class InvoicingService {
         }
         assertCashbookWritable(cashbook);
         assertSameCurrency(cashbook.currency, invoice.currency, 'invoice vs cashbook on send');
+
+        // Sending is what takes stock off the shelf and starts a rental, so a
+        // draft written before those modules went off must not do it now.
+        await this.assertFeatures(workspaceId, userId, stockFeaturesOf(invoice.items));
 
         if (payment?.paymentAmount) {
             const payAmt = new Decimal(payment.paymentAmount);
@@ -1432,8 +1448,9 @@ export class InvoicingService {
      * Inventory and rental lines need Item Rentals. Invoicing itself works
      * for free-text service lines with all of those off.
      *
-     * Only new or rewritten lines are checked: sending, voiding and paying an
-     * existing invoice never are, so historical invoices still close.
+     * Checked when lines are written. Sending checks the stock lines once more
+     * (see `sendInvoice`); voiding and paying never check anything, so
+     * historical invoices still close.
      */
     private async assertLineItemFeatures(
         workspaceId: string,
@@ -1445,12 +1462,16 @@ export class InvoicingService {
             taxId?: string | null;
         }>,
     ): Promise<void> {
-        const needed = new Set<FeatureKeyId>();
-        for (const item of items) {
-            if (item.productServiceId || item.taxId) needed.add('INVOICING.CATALOG');
-            if (item.lineType === 'RENTAL') needed.add('INVENTORY.ITEM_RENTALS');
-            else if (item.inventoryItemId) needed.add('INVENTORY');
-        }
+        const needed = stockFeaturesOf(items);
+        if (items.some((item) => item.productServiceId || item.taxId)) needed.add('INVOICING.CATALOG');
+        await this.assertFeatures(workspaceId, userId, needed);
+    }
+
+    private async assertFeatures(
+        workspaceId: string,
+        userId: string,
+        needed: ReadonlySet<FeatureKeyId>,
+    ): Promise<void> {
         const memo = createFeatureMemo();
         for (const key of needed) {
             await assertWorkspaceFeature(workspaceId, key, userId, { memo });
