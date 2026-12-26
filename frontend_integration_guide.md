@@ -129,6 +129,7 @@ Manage how the invoice PDF looks.
     1. Status becomes `SENT`.
     2. Accounts Receivable Obligation is created in Cashbook.
     3. **Stock-Out happens:** Any line item linked to `inventoryItemId` has its quantity reduced in Inventory automatically.
+       A draft with stock or rental lines answers `403 FEATURE_DISABLED` when Inventory or Item rentals has been turned off since it was written. It stays a draft; edit out those lines, or turn the module back on.
     4. PDF is generated in memory based on [Settings](file:///home/r/Music/project-task_cashbook-backend/src/modules/invoicing/pdf.generator.ts#50-58).
     5. An email with the PDF attached is sent to the customer.
 - **`POST /:invoiceId/void`**
@@ -193,10 +194,10 @@ Payments are **cross-confirmed**: recording a payment on either side opens a set
 - **`GET /peer-links/:peerLinkId`** — one link with full settlement history.
 - **`GET /peer-links/:peerLinkId/acceptable-cashbooks`** — counterparty only: their currency-matched, active books (excludes the initiator's book). Returns `[]` (not an error) once the link is no longer pending — the picker just has nothing to offer.
 - **`POST /peer-links/:peerLinkId/accept`** — counterparty only. **Body:** `{ "cashbookId": "uuid" }`
-  - Validates: book is theirs to manage, same currency as the link, not the initiator's book. Creates both mirrored obligations (opening journals included), auto-creates a linked contact for the counterparty in each workspace, sets `ACCEPTED`. Idempotency-Key required.
+  - Validates: book is theirs to manage, same currency as the link, not the initiator's book. Creates both mirrored obligations (opening journals included), auto-creates a linked contact for the counterparty in each workspace, sets `ACCEPTED`. Idempotency-Key required. `403 FEATURE_DISABLED` when the person who sent it can no longer use Peer loans; show the message as it is, declining still works. Accepting a rental contract answers the same way for a lender without Item rentals.
 - **`POST /peer-links/:peerLinkId/decline`** — counterparty only. **Body:** `{ "reason": "Optional" }`
 - **`POST /peer-links/:peerLinkId/cancel`** — initiator only, PENDING only. Accepted links are settled or written off from the books, not cancelled here.
-- **`GET /peer-links/users/lookup?email=`** — exact-match user lookup for the proposal form (no enumeration surface).
+- **`GET /users/lookup?email=`** — exact-match user lookup for the proposal form (no enumeration surface). Not tied to any feature: stock requests and rental contracts use it too. `GET /peer-links/users/lookup` still answers for older app versions, but only while Peer Links is available.
 
 ### Cross-confirmed settlements
 - A payment = an ordinary Entry with `obligationId` on either side's obligation (`POST /entries/cashbook/:cashbookId`). This automatically creates a `PENDING` settlement and notifies the counterparty.

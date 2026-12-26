@@ -127,6 +127,8 @@ These 5 surfaces belong to a **user as a recipient across workspaces**, never ti
 | **Incoming Peer Loans** | `/obligations` (Peer Links tab) | Visible if `OBLIGATIONS.PEER_LINKS` enabled **OR** `portals.pendingPeerLinks > 0` | Hidden & blocked if `OBLIGATIONS.PEER_LINKS` is `ROLLED_BACK`/`HIDDEN` |
 | **Incoming Stock / Rental Agreements** | `/inventory` (Requests) / `/rentals` (Pending) / `/my-tenancies` (Borrowed items) | Visible if `portals.pendingStockRequests > 0` or `portals.activeOrPendingBorrowedRentals > 0` | Respects global lifecycle of `INVENTORY.STOCK_TRANSFERS` / `INVENTORY.ITEM_RENTALS` |
 
+**One rule per page.** The client holds each condition above once, as an access rule in `src/hooks/useFeatureAccess.ts` (`STOCK_REQUESTS_ACCESS`, `RENTAL_AGREEMENTS_ACCESS`, `TENANCIES_ACCESS`, `SHARED_ENTRIES_ACCESS`). The route guard, the lists a page asks for, links from other pages and links in notifications all read the same rule, so none can offer what another refuses. Stock requests and rental contracts are separate rules: having one never causes a request for the other.
+
 ---
 
 ### 2.5 Default-Locked Modules, InChange-Managed Sub-Features & Unique Business Names (Phase 7)
@@ -165,7 +167,7 @@ How it behaves:
   - a deleted workspace frees its name;
   - another account may use the same name;
   - personal workspaces.
-- There is no ownership-transfer or reactivation path today. If one is added, it must run the same check for the receiving owner.
+- Transferring ownership (`POST /workspaces/:workspaceId/transfer-ownership`) runs the same check for the receiving owner. There is no reactivation path today; if one is added, it must do the same.
 
 ---
 
@@ -453,6 +455,7 @@ Suppose a Superadmin enables an unpublished (`HIDDEN` or `ROLLED_BACK`) feature 
      }
      ```
    - Computed in parallel with existing profile queries using indexed `exists`/`count` queries.
+   - `isReferralAgent: boolean` says whether the person has a referral section. The client asks for `GET /workspaces/:id/referrals` only when it is not `false`; for everyone else that endpoint answers 404 by design.
 
 ### 5.2 Workspace Feature Management Endpoints
 
@@ -637,7 +640,7 @@ Replaces the 3 duplicated modals in `AppSidebar.tsx`, `AppHeader.tsx`, and `Cash
 | `CASHBOOKS.SHARED_ENTRIES` | `shared-entries.routes.ts` (inbox & actions; person-scoped check checks global lifecycle, accept checks destination workspace), `entries.routes.ts` (`/:entryId/sharing/*`) | Outbound `syncSharedEntry()` checks sender workspace feature |
 | `CASHBOOKS.RECEIPTS` | `entries.routes.ts` (`/:entryId/receipt/*`) | Uses core workspace branding |
 | `OBLIGATIONS` | `obligations.routes.ts`, `workspaceObligationsRouter` | Historical settlement on existing `entry.obligationId` still allowed internally |
-| `OBLIGATIONS.PEER_LINKS` | `peerLinksCashbookRouter`, `peerLinksRouter` (person-scoped checks global lifecycle; propose/accept checks workspace) | Requires `OBLIGATIONS` |
+| `OBLIGATIONS.PEER_LINKS` | `peerLinksCashbookRouter`, `peerLinksRouter` (person-scoped checks global lifecycle; propose/accept checks workspace) | Requires `OBLIGATIONS`. `GET /peer-links/users/lookup` stays here for app versions already installed; everything else uses the core `GET /users/lookup` (§7.4) |
 | `TARGETS` | `targets.routes.ts` | Leaf module |
 | `INVOICING` | `invoicing.routes.ts` (keep `/invoice-logos` public router **unguarded** so already-emailed customer logos still load!) | Requires `OBLIGATIONS` |
 | `INVOICING.CATALOG` | `catalog.routes.ts` | Requires `INVOICING` |
@@ -662,6 +665,9 @@ Replaces the 3 duplicated modals in `AppSidebar.tsx`, `AppHeader.tsx`, and `Cash
 - **`AccountTransactionsService` (`src/modules/account-transactions/account-transactions.service.ts`):** Reject `dto.inventoryItems` when `INVENTORY` is disabled (keep reversal cleanup intact).
 - **`ObligationsService` (`src/modules/cashbook-obligations/`):** Reject `dto.inventoryItems` when `INVENTORY` is disabled.
 - **`InvoicingService` & `CatalogService`:** Reject `inventoryItemId` when `INVENTORY` is disabled; reject `lineType === 'RENTAL'` when `INVENTORY.ITEM_RENTALS` is disabled; reject `productServiceId`/`taxId` creation when `INVOICING.CATALOG` is disabled.
+  - **Sending** checks the stock lines again, because sending is what deducts stock and starts a rental: a draft written before `INVENTORY` or `INVENTORY.ITEM_RENTALS` went off is refused and stays a draft. Rewritten without those lines it goes out normally. Catalogue products and taxes on a draft are plain amounts by then, so they are not checked again. Voiding and paying are never checked.
+- **Accepting what somebody else proposed (`assertCounterpartyFeature`):** Accepting a loan or a rental contract writes into the proposer's workspace too (a receivable or payable; a rental and its stock). The proposer must therefore still have `OBLIGATIONS.PEER_LINKS` or `INVENTORY.ITEM_RENTALS`. The person accepting is told so in words meant for them, without the reason. Declining and cancelling stay open, so reserved stock can always be released. Receiving stock that was already sent stays open as well: it is physically on its way.
+- **`TicketingConfigService`:** Reject creating or changing a `MEMBERSHIP` offer when `TICKETING.MEMBERSHIPS` is disabled (deleting one stays possible).
 - **`TimeTrackingService` & `AttendanceService`:** Reject `taskId`/`projectId` time entries and `allowTaskSiteClockIn` when `PROJECTS_TASKS` is disabled.
 - **`MembersService` (`src/modules/members/members.service.ts`):** Reject assigning `staffTag: TICKETING` when `TICKETING` is disabled on the workspace (existing staff tags remain readable/clearable!).
 - **Background Schedulers (`src/jobs/`):**
@@ -674,7 +680,7 @@ Replaces the 3 duplicated modals in `AppSidebar.tsx`, `AppHeader.tsx`, and `Cash
 
 - **Core Hooks & Guards:**
   - `src/types/features.ts`, `src/hooks/useWorkspaceFeatures.ts`, `src/components/features/FeatureGate.tsx`, `src/components/features/RequireFeature.tsx`, `src/components/features/AdminPreviewBanner.tsx`.
-  - `src/hooks/useWorkspaceNavigation.ts`: On workspace switch, if current route belongs to a feature disabled in the target workspace (including `/housing/*`, `/team/workers/*`, `/developer`, `/inventory/*`, `/invoice/*`, `/ticketing/*`, `/projects/*`, `/tasks/*`, `/time-tracking`, `/accounting`, `/reports`, `/targets`, `/obligations`, `/rentals`), navigate cleanly to `/cashbooks`.
+  - `src/hooks/useWorkspaceNavigation.ts`: On workspace switch, if current route belongs to a feature disabled in the target workspace (including `/housing/*`, `/team/workers/*`, `/developer`, `/inventory/*`, `/invoice/*`, `/ticketing/*`, `/projects/*`, `/tasks/*`, `/time-tracking`, `/accounting`, `/reports`, `/targets`, `/obligations`, `/rentals`), navigate cleanly to `/cashbooks`. A page about one record of the old workspace (`/inventory/:id/movements`, `/projects/:id`, `/team/workers/:id`, …) goes to its list instead when the feature is on in the new one. `WorkspaceOutlet` holds the page back until that is settled, so the new workspace is never asked for the old one's record.
 - **Navigation (`navConfig.ts`, `useAppNavigation.ts`, `AppSidebar.tsx`, `MobileBottomNav.tsx`):**
   - Add `feature?: FeatureKeyId` and `portalKey?: keyof UserPortals` to `NavItem`.
   - Wait until `resolvedFeatures` is loaded alongside `workspaceType` + `role` → zero sidebar flash.
@@ -704,6 +710,14 @@ Replaces the 3 duplicated modals in `AppSidebar.tsx`, `AppHeader.tsx`, and `Cash
   - `Reports/index.tsx`: Gate `aging` tab behind `OBLIGATIONS || INVOICING`.
   - `Housing/index.tsx`: Gate "Item rentals" cross-link behind `INVENTORY.ITEM_RENTALS`; gate "My tenancies" cross-link behind `portals.hasTenancies`.
   - `Ticketing/index.tsx`: Gate `memberships` tab behind `TICKETING.MEMBERSHIPS`.
+
+### 7.4 Rules for Features That Use Each Other
+
+- **A list from another feature is asked for on purpose.** `useAgreements`, `usePeerLinks` and `useObligations` fetch nothing unless the caller says so. Many screens need only their actions (propose, accept, record), and a list fetched along the way is refused when its feature is off.
+- **What several features share belongs to none of them.** `GET /users/lookup?email=` finds an account by exact email for loan proposals, stock requests and rental contracts. It needs a signed-in user and no feature, so withdrawing Peer Links leaves the other two working.
+- **An optional extra never blocks the main action.** Creating an inventory item with `createProductService` while `INVOICING.CATALOG` is off creates the item without a catalogue product.
+- **A record's own workspace decides, not the open one.** Dialogs opened on a cashbook or an entry check features against that book's workspace.
+- **The check for all of this** is `src/test/crossFeatureRequests.test.tsx` in the client. It renders each page with only the features it needs, against a stand-in server that refuses the rest, and fails if anything was refused. Add a row for every new page.
 
 ---
 

@@ -307,6 +307,12 @@ Day counting skips non-working days and holidays, so Friday→Monday is two days
 not four. A clash rolls the entire approval back; you never get half a holiday
 booked.
 
+A workspace starts with **no leave types**, and nobody can ask for leave until
+there is one. Whoever holds `MANAGE_ATTENDANCE` adds them in Time tracking →
+Settings (`POST /attendance/leave-types`). Removing one
+(`DELETE /attendance/leave-types/:id`) only closes it to new requests; those
+already made keep it, and adding the same name again brings it back.
+
 ### Flags
 
 `LATE_IN`, `EARLY_OUT`, `MISSED_CLOCK_OUT`, `ABSENT`, `OUT_OF_GEOFENCE`. Flags
