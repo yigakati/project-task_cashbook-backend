@@ -1,7 +1,7 @@
 import { injectable, inject } from 'tsyringe';
 import { PrismaClient } from '@prisma/client';
 import { UsersRepository } from './users.repository';
-import { NotFoundError } from '../../core/errors/AppError';
+import { AppError, NotFoundError } from '../../core/errors/AppError';
 import { UpdateProfileDto } from './users.dto';
 import {
     isPlatformSettingEnabled,
@@ -215,19 +215,50 @@ export class UsersService {
     }
 
     /**
+     * Exact-email lookup for addressing somebody: a loan agreement, a stock
+     * request, a rental contract. Returns the bare minimum needed to do that —
+     * never a search surface, and no existence oracle beyond what sending the
+     * proposal already is.
+     *
+     * Lives here rather than with any one of those features, because each can
+     * be switched off on its own.
+     */
+    async lookupByEmail(email: string) {
+        const user = await this.prisma.user.findUnique({
+            where: { email: email.toLowerCase() },
+            select: { id: true, firstName: true, lastName: true, email: true, isActive: true },
+        });
+        if (!user || !user.isActive) {
+            throw new AppError('No active user found with that email', 404, 'USER_NOT_FOUND');
+        }
+        return {
+            id: user.id,
+            firstName: user.firstName,
+            lastName: user.lastName,
+            email: user.email,
+        };
+    }
+
+    /**
      * `hasPassword` and `linkedProviders` are what the account-settings page
      * uses to decide "set up password" vs. "change password", and to show
      * which of Google/OC are connected — never the raw hash or the
-     * join-table shape.
+     * join-table shape. `isReferralAgent` tells the app whether to ask for the
+     * referral figures at all: for everyone else that answers 404.
      */
-    private toProfileResponse<T extends { passwordHash: string | null; linkedIdentities: { provider: string }[] }>(
-        user: T,
-    ) {
-        const { passwordHash, linkedIdentities, ...rest } = user;
+    private toProfileResponse<
+        T extends {
+            passwordHash: string | null;
+            linkedIdentities: { provider: string }[];
+            referralAgent: { isActive: boolean } | null;
+        },
+    >(user: T) {
+        const { passwordHash, linkedIdentities, referralAgent, ...rest } = user;
         return {
             ...rest,
             hasPassword: Boolean(passwordHash),
             linkedProviders: linkedIdentities.map((identity) => identity.provider),
+            isReferralAgent: referralAgent?.isActive ?? false,
         };
     }
 }

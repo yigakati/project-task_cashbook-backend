@@ -39,4 +39,20 @@ export class UsersController {
             next(error);
         }
     }
+
+    async lookupUser(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+        try {
+            const user = await this.usersService.lookupByEmail(req.query.email as string);
+
+            const response: ApiResponse = {
+                success: true,
+                message: 'User found',
+                data: user,
+            };
+
+            res.status(StatusCodes.OK).json(response);
+        } catch (error) {
+            next(error);
+        }
+    }
 }

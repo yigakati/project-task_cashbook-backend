@@ -1,6 +1,8 @@
 import { Router, NextFunction, Request, Response } from 'express';
 import { container } from 'tsyringe';
 import { PeerLinksController } from './peer-links.controller';
+import { UsersController } from '../users/users.controller';
+import { userLookupQuerySchema } from '../users/users.dto';
 import { authenticate } from '../../middlewares/authenticate';
 import { requireFeature, requireGlobalFeature } from '../../middlewares/requireFeature';
 import { requireCashbookMember, requireWorkspaceMember } from '../../middlewares/authorize';
@@ -16,7 +18,6 @@ import {
     cancelPeerLinkSchema,
     settlementDecisionSchema,
     peerLinkQuerySchema,
-    userLookupQuerySchema,
     workspaceObligationsQuerySchema,
 } from './peer-links.dto';
 
@@ -35,6 +36,7 @@ export const peerLinksCashbookRouter = Router({ mergeParams: true });
 export const peerLinksRouter = Router();
 
 const controller = container.resolve(PeerLinksController);
+const usersController = container.resolve(UsersController);
 
 peerLinksCashbookRouter.use(authenticate as any);
 peerLinksCashbookRouter.use(requireFeature('OBLIGATIONS.PEER_LINKS') as any);
@@ -58,9 +60,10 @@ peerLinksRouter.get('/',
     controller.getPeerLinks.bind(controller) as any,
 );
 
+// Kept for app versions already installed; new ones call GET /users/lookup.
 peerLinksRouter.get('/users/lookup',
     validateMultiple({ query: userLookupQuerySchema }),
-    controller.lookupUser.bind(controller) as any,
+    usersController.lookupUser.bind(usersController) as any,
 );
 
 peerLinksRouter.get('/:peerLinkId',
