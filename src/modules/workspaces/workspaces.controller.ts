@@ -1,4 +1,5 @@
 import { injectable } from 'tsyringe';
+import { requestFeatureActor } from '../../middlewares/requireFeature';
 import { Response, NextFunction } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import { WorkspacesService } from './workspaces.service';
@@ -10,7 +11,11 @@ export class WorkspacesController {
 
     async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
-            const workspaces = await this.workspacesService.getUserWorkspaces(req.user.userId);
+            const actor = await requestFeatureActor(req);
+            const workspaces = await this.workspacesService.getUserWorkspaces(
+                req.user.userId,
+                actor.isSuperAdmin,
+            );
             res.status(StatusCodes.OK).json({
                 success: true,
                 message: 'Workspaces retrieved successfully',
@@ -36,7 +41,12 @@ export class WorkspacesController {
 
     async create(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
-            const workspace = await this.workspacesService.createBusinessWorkspace(req.user.userId, req.body);
+            const actor = await requestFeatureActor(req);
+            const workspace = await this.workspacesService.createBusinessWorkspace(
+                req.user.userId,
+                req.body,
+                { userId: req.user.userId, isSuperAdmin: actor.isSuperAdmin },
+            );
             res.status(StatusCodes.CREATED).json({
                 success: true,
                 message: 'Business workspace created successfully',
@@ -70,6 +80,25 @@ export class WorkspacesController {
             res.status(StatusCodes.OK).json({
                 success: true,
                 message: 'Workspace deleted successfully',
+            });
+        } catch (error) {
+            next(error);
+        }
+    }
+
+    async transferOwnership(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+        try {
+            const actor = await requestFeatureActor(req);
+            const workspace = await this.workspacesService.transferOwnership(
+                req.params.workspaceId as string,
+                req.user.userId,
+                req.body.newOwnerId,
+                { userId: req.user.userId, isSuperAdmin: actor.isSuperAdmin },
+            );
+            res.status(StatusCodes.OK).json({
+                success: true,
+                message: 'Workspace ownership transferred successfully',
+                data: workspace,
             });
         } catch (error) {
             next(error);

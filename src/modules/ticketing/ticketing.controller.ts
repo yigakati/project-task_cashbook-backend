@@ -56,7 +56,7 @@ export class TicketingController {
 
     async quote(req: AuthenticatedRequest, res: Response, next: NextFunction) {
         try {
-            ok(res, 'Price quote', await this.ticketing.quote(wsId(req), req.body));
+            ok(res, 'Price quote', await this.ticketing.quote(wsId(req), req.body, req.user.userId));
         } catch (error) { next(error); }
     }
 

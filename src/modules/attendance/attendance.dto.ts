@@ -89,6 +89,13 @@ export type CreateHolidayDto = z.infer<typeof createHolidaySchema>;
 
 const leavePortion = z.nativeEnum(LeaveDayPortion);
 
+export const createLeaveTypeSchema = z.object({
+    name: z.string().trim().min(1, 'Give it a name').max(100),
+    /** Whether the days still count as paid time. */
+    isPaid: z.boolean().default(true),
+});
+export type CreateLeaveTypeDto = z.infer<typeof createLeaveTypeSchema>;
+
 export const createLeaveRequestSchema = z.object({
     leaveTypeId: z.string().uuid(),
     startDate: isoDate,

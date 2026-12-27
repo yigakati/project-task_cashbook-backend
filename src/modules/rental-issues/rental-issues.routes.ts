@@ -1,6 +1,7 @@
 import { Router, RequestHandler } from 'express';
 import { container } from 'tsyringe';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireGlobalFeature } from '../../middlewares/requireFeature';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
 import { idempotency } from '../../middlewares/idempotency';
@@ -20,8 +21,10 @@ const handle =
         }
     };
 router.use(authenticate as RequestHandler);
+// A borrower's own rentals: person-scoped, so only the platform kill-switch.
 router.get(
     '/rentals/mine',
+    requireGlobalFeature('INVENTORY.ITEM_RENTALS') as RequestHandler,
     handle((r) => service.rentals(r.user.userId)),
 );
 router.get(

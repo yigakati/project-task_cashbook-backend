@@ -1,6 +1,26 @@
 import { injectable, inject } from 'tsyringe';
 import { PrismaClient } from '@prisma/client';
 import { WorkspaceType, WorkspaceRole } from '../../core/types';
+import { WORKSPACE_LOGO_INCLUDE } from './workspace-logo';
+
+/** What hydration needs per row: the resolver's inputs plus the legacy list's. */
+const WORKSPACE_LIST_FEATURE_SELECT = {
+    featureKey: true,
+    enabled: true,
+    source: true,
+    adminOverride: true,
+    enabledAt: true,
+} as const;
+
+/** Everything a listed workspace carries, loaded in one query. */
+export const WORKSPACE_LIST_INCLUDE = {
+    owner: { select: { id: true, email: true, firstName: true, lastName: true } },
+    // Saved feature state, loaded with the workspace so the service can
+    // resolve every workspace's features without another query per workspace.
+    features: { select: WORKSPACE_LIST_FEATURE_SELECT },
+    ...WORKSPACE_LOGO_INCLUDE,
+    _count: { select: { members: true, cashbooks: true } },
+} as const;
 
 @injectable()
 export class WorkspacesRepository {
@@ -13,6 +33,7 @@ export class WorkspacesRepository {
                 owner: {
                     select: { id: true, email: true, firstName: true, lastName: true },
                 },
+                ...WORKSPACE_LOGO_INCLUDE,
                 _count: { select: { members: true, cashbooks: true } },
             },
         });
@@ -32,30 +53,11 @@ export class WorkspacesRepository {
         const [owned, memberships] = await Promise.all([
             this.prisma.workspace.findMany({
                 where: { ownerId: userId, isActive: true },
-                include: {
-                    owner: {
-                        select: { id: true, email: true, firstName: true, lastName: true },
-                    },
-                    // What a superadmin has unlocked here. Carried on the
-                    // workspace the client already loads, so hiding an action
-                    // it was never granted costs no extra request.
-                    features: { select: { feature: true, enabledAt: true } },
-                    _count: { select: { members: true, cashbooks: true } },
-                },
+                include: WORKSPACE_LIST_INCLUDE,
             }),
             this.prisma.workspaceMember.findMany({
                 where: { userId },
-                include: {
-                    workspace: {
-                        include: {
-                            owner: {
-                                select: { id: true, email: true, firstName: true, lastName: true },
-                            },
-                            features: { select: { feature: true, enabledAt: true } },
-                            _count: { select: { members: true, cashbooks: true } },
-                        },
-                    },
-                },
+                include: { workspace: { include: WORKSPACE_LIST_INCLUDE } },
             }),
         ]);
 
@@ -96,6 +98,7 @@ export class WorkspacesRepository {
                 owner: {
                     select: { id: true, email: true, firstName: true, lastName: true },
                 },
+                ...WORKSPACE_LOGO_INCLUDE,
                 _count: { select: { members: true, cashbooks: true } },
             },
         });

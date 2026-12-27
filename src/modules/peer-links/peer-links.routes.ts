@@ -1,7 +1,10 @@
 import { Router, NextFunction, Request, Response } from 'express';
 import { container } from 'tsyringe';
 import { PeerLinksController } from './peer-links.controller';
+import { UsersController } from '../users/users.controller';
+import { userLookupQuerySchema } from '../users/users.dto';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature, requireGlobalFeature } from '../../middlewares/requireFeature';
 import { requireCashbookMember, requireWorkspaceMember } from '../../middlewares/authorize';
 import { getPrismaClient } from '../../config/database';
 import { NotFoundError } from '../../core/errors/AppError';
@@ -15,7 +18,6 @@ import {
     cancelPeerLinkSchema,
     settlementDecisionSchema,
     peerLinkQuerySchema,
-    userLookupQuerySchema,
     workspaceObligationsQuerySchema,
 } from './peer-links.dto';
 
@@ -34,8 +36,10 @@ export const peerLinksCashbookRouter = Router({ mergeParams: true });
 export const peerLinksRouter = Router();
 
 const controller = container.resolve(PeerLinksController);
+const usersController = container.resolve(UsersController);
 
 peerLinksCashbookRouter.use(authenticate as any);
+peerLinksCashbookRouter.use(requireFeature('OBLIGATIONS.PEER_LINKS') as any);
 
 peerLinksCashbookRouter.post('/',
     requireCashbookMember(CashbookPermission.MANAGE_OBLIGATIONS) as any,
@@ -47,15 +51,19 @@ peerLinksCashbookRouter.post('/',
 // ─── Person-scoped peer link surface ───────────────────
 
 peerLinksRouter.use(authenticate as any);
+// Person-scoped inbox: only the platform kill-switch applies here. Accepting
+// INTO a book additionally needs Peer Links on in that book's workspace.
+peerLinksRouter.use(requireGlobalFeature('OBLIGATIONS.PEER_LINKS') as any);
 
 peerLinksRouter.get('/',
     validateMultiple({ query: peerLinkQuerySchema }),
     controller.getPeerLinks.bind(controller) as any,
 );
 
+// Kept for app versions already installed; new ones call GET /users/lookup.
 peerLinksRouter.get('/users/lookup',
     validateMultiple({ query: userLookupQuerySchema }),
-    controller.lookupUser.bind(controller) as any,
+    usersController.lookupUser.bind(usersController) as any,
 );
 
 peerLinksRouter.get('/:peerLinkId',
@@ -80,6 +88,10 @@ const cashbookIdFromBody = (req: Request, _res: Response, next: NextFunction) =>
     next();
 };
 
+// Person-scoped inbox: only the platform kill-switch applies here. Accepting
+// into a book runs ensureOrAutoUnlockFeature inside the accept transaction,
+// which enforces platform/override/RBAC guardrails and auto-unlocks
+// OBLIGATIONS + OBLIGATIONS.PEER_LINKS when eligible.
 peerLinksRouter.post('/:peerLinkId/accept',
     validateMultiple({ body: respondPeerLinkSchema }),
     cashbookIdFromBody,
@@ -130,6 +142,7 @@ peerLinksRouter.post('/settlements/:settlementId/decision',
 
 export const workspaceObligationsRouter = Router({ mergeParams: true });
 workspaceObligationsRouter.use(authenticate as any);
+workspaceObligationsRouter.use(requireFeature('OBLIGATIONS') as any);
 workspaceObligationsRouter.get('/',
     requireWorkspaceMember() as any,
     validateMultiple({ query: workspaceObligationsQuerySchema }),

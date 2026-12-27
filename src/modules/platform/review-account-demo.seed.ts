@@ -6,6 +6,7 @@ import {
     PrismaClient,
     TaskPriority,
     TaskStatus,
+    WorkspaceFeatureSource,
     WorkspaceType,
 } from '@prisma/client';
 import { DateTime } from 'luxon';
@@ -22,6 +23,26 @@ import { HousingService } from '../housing/housing.service';
 import { ProjectsService } from '../projects/projects.service';
 import { TasksService } from '../tasks/tasks.service';
 import { logger } from '../../utils/logger';
+import type { FeatureKeyId } from '../../core/features/feature-catalog';
+import { enableWorkspaceFeatures } from '../../core/features/workspace-feature-seed';
+
+/**
+ * Every module the store-review workspaces demonstrate, switched on
+ * explicitly so a reviewer never meets a hidden screen, whatever the platform
+ * defaults are at the time. Features a workspace type cannot use are skipped.
+ */
+export const REVIEW_DEMO_FEATURES: FeatureKeyId[] = [
+    'OBLIGATIONS',
+    'OBLIGATIONS.PEER_LINKS',
+    'TARGETS',
+    'INVOICING',
+    'INVOICING.CATALOG',
+    'INVENTORY',
+    'HOUSING',
+    'ACCOUNTING',
+    'PROJECTS_TASKS',
+    'TIME_ATTENDANCE',
+];
 
 const DEMO_BUSINESS_NAME = 'Savannah Retail Demo Ltd';
 const DEMO_CURRENCY = 'UGX';
@@ -83,6 +104,24 @@ export class ReviewAccountDemoSeeder {
         return businessCount === 0 && personalEntryCount === 0;
     }
 
+    /**
+     * Keep every demonstrated module switched on in the account's workspaces.
+     * Runs on every boot check (not only on first seed), so accounts seeded
+     * before feature control existed are brought in line too. Idempotent.
+     */
+    async ensureDemoFeatures(userId: string): Promise<void> {
+        const workspaces = await this.prisma.workspace.findMany({
+            where: { ownerId: userId, isActive: true },
+            select: { id: true, type: true },
+        });
+        for (const w of workspaces) {
+            await enableWorkspaceFeatures(this.prisma, w.id, w.type, REVIEW_DEMO_FEATURES, {
+                source: WorkspaceFeatureSource.SETUP_WIZARD,
+                actorId: userId,
+            });
+        }
+    }
+
     /** Populate fictional Personal + Business demo data idempotently. */
     async seedIfEmpty(userId: string): Promise<boolean> {
         if (!(await this.needsDemoData(userId))) return false;
@@ -120,6 +159,11 @@ export class ReviewAccountDemoSeeder {
             select: { id: true },
         });
         if (!personal) return;
+
+        await enableWorkspaceFeatures(this.prisma, personal.id, 'PERSONAL', REVIEW_DEMO_FEATURES, {
+            source: WorkspaceFeatureSource.SETUP_WIZARD,
+            actorId: userId,
+        });
 
         const [cashbook, wallets] = await Promise.all([
             this.prisma.cashbook.findFirst({
@@ -257,6 +301,11 @@ export class ReviewAccountDemoSeeder {
             name: DEMO_BUSINESS_NAME,
             type: 'BUSINESS',
             defaultCurrency: DEMO_CURRENCY,
+        });
+
+        await enableWorkspaceFeatures(this.prisma, business.id, 'BUSINESS', REVIEW_DEMO_FEATURES, {
+            source: WorkspaceFeatureSource.SETUP_WIZARD,
+            actorId: userId,
         });
 
         await this.prisma.workspaceProfile.update({

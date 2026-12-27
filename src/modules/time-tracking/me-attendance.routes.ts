@@ -11,11 +11,14 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { TimeTrackingController } from './time-tracking.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireGlobalFeature } from '../../middlewares/requireFeature';
 
 const router = Router();
 const controller = container.resolve(TimeTrackingController);
 
 router.use(authenticate as any);
+// Person-scoped: answers to the platform kill-switch, not a workspace toggle.
+router.use(requireGlobalFeature('TIME_ATTENDANCE') as any);
 
 /** Close my open session, wherever it is. */
 router.post(

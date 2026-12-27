@@ -7,6 +7,7 @@ import { Decimal } from '@prisma/client/runtime/library';
 import { NotFoundError, AppError, AuthorizationError } from '../../core/errors/AppError';
 import { AuditAction } from '../../core/types';
 import { withFinancialTransaction } from '../../core/db/transaction';
+import { assertCounterpartyFeature } from '../../core/features/feature-access';
 import { NotificationsService } from '../notifications/notifications.service';
 import { InventoryService } from './inventory.service';
 import {
@@ -193,6 +194,18 @@ export class RentalAgreementsService {
             if (pending.status !== RentalAgreementStatus.PENDING) {
                 throw new AppError(`This agreement is already ${pending.status.toLowerCase()}`, 400, 'INVALID_STATUS');
             }
+
+            // Accepting starts a rental in the LENDER's books and takes the
+            // stock off their shelf, so they must still have Item rentals. The
+            // borrower needs no module; declining and cancelling stay open so
+            // the reserved stock can always be released.
+            await assertCounterpartyFeature(
+                { workspaceId: pending.lenderWorkspaceId, userId: pending.lenderUserId },
+                'INVENTORY.ITEM_RENTALS',
+                'The business lending these items is not renting items out on InChange at the moment. '
+                    + 'Ask them to turn Item rentals back on, or decline the contract.',
+                tx,
+            );
 
             // Provenance workspace: the borrower's choice. Owner passes; a
             // member must hold OWNER/ADMIN — the same rule the options list

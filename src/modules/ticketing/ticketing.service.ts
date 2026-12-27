@@ -25,7 +25,8 @@ import {
 } from '../../core/errors/AppError';
 import { AuditAction, StaffTag, WorkspaceRole } from '../../core/types';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
-import { ticketDeskCapabilities, isTicketingEnabled } from '../../core/authz/ticketing-access';
+import { ticketDeskCapabilities } from '../../core/authz/ticketing-access';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
 import { withFinancialTransaction } from '../../core/db/transaction';
 import { acquireLocks } from '../../core/db/locks';
 import { toDecimal } from '../../core/finance/money';
@@ -204,12 +205,12 @@ export class TicketingService {
     // ─── Quote ────────────────────────────────────────
 
     /** A price preview, computed by the function that will do the charging. */
-    async quote(workspaceId: string, dto: QuoteSaleDto) {
+    async quote(workspaceId: string, dto: QuoteSaleDto, userId: string | null = null) {
         const clock = await ticketClockFor(this.prisma, workspaceId);
         const businessDate = clock.businessDate(new Date());
         const session = await this.requireSession(workspaceId, clock, businessDate, dto.sessionId);
         const membership = await this.resolveMembership(
-            this.prisma, workspaceId, dto.memberNo, businessDate,
+            this.prisma, workspaceId, dto.memberNo, businessDate, userId,
         );
 
         const result = quoteSale({
@@ -306,7 +307,9 @@ export class TicketingService {
 
             // Re-price under the lock, from the database, ignoring anything the
             // client thought the answer was.
-            const membership = await this.resolveMembership(tx, workspaceId, dto.memberNo, businessDate);
+            const membership = await this.resolveMembership(
+                tx, workspaceId, dto.memberNo, businessDate, actor.userId,
+            );
             const quote = quoteSale({
                 types: this.typeSnapshots(session.types),
                 lines: dto.lines,
@@ -1277,8 +1280,13 @@ export class TicketingService {
         workspaceId: string,
         memberNo: string | undefined,
         businessDate: BusinessDate,
+        /** The caller: a DB-verified superadmin previewing Memberships may use it. */
+        userId: string | null = null,
     ): Promise<(MembershipSnapshot & { contactId: string }) | null> {
         if (!memberNo?.trim()) return null;
+        // A member card is a Memberships capability: with the sub-feature off
+        // the desk still sells, but cannot price against a card.
+        await assertWorkspaceFeature(workspaceId, 'TICKETING.MEMBERSHIPS', userId, { db });
 
         const membership = await (db as PrismaClient).membership.findUnique({
             where: { workspaceId_memberNo: { workspaceId, memberNo: memberNo.trim() } },

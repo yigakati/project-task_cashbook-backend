@@ -1,4 +1,5 @@
 import { injectable, inject } from 'tsyringe';
+import { keepWhereFeatureEnabled } from '../../core/features/feature-access';
 import {
     NotificationEntityType,
     NotificationType,
@@ -497,7 +498,9 @@ export class TargetsService {
         });
 
         let created = 0;
-        for (let current of candidates) {
+        // Targets switched off: no new periods until it is back on, when the
+        // MAX_ROLLOVERS catch-up below fills the gap.
+        for (let current of await keepWhereFeatureEnabled('TARGETS', candidates, (t) => t.workspaceId, this.prisma)) {
             const clock = await clockFor(this.prisma, current.workspaceId);
             const today = clock.businessDate(now);
 
@@ -549,7 +552,7 @@ export class TargetsService {
         });
 
         let sent = 0;
-        for (const target of targets) {
+        for (const target of await keepWhereFeatureEnabled('TARGETS', targets, (t) => t.workspaceId, this.prisma)) {
             try {
                 sent += await this.alertOne(target, now);
             } catch (error) {
@@ -643,7 +646,7 @@ export class TargetsService {
         });
 
         let sent = 0;
-        for (const target of candidates) {
+        for (const target of await keepWhereFeatureEnabled('TARGETS', candidates, (t) => t.workspaceId, this.prisma)) {
             try {
                 sent += await this.remindOne(target, now);
             } catch (error) {

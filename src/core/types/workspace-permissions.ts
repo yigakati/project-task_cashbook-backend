@@ -60,6 +60,16 @@ export enum WorkspacePermission {
     // ─── Operational modules ───
     VIEW_INVENTORY = 'VIEW_INVENTORY',
     MANAGE_INVENTORY = 'MANAGE_INVENTORY',
+    /**
+     * Landlord housing: properties, units, tenancies and their rent books.
+     *
+     * Split out of VIEW_INVENTORY / MANAGE_INVENTORY so housing and inventory
+     * can be granted, and later feature-toggled, independently. Item rentals
+     * (InventoryRental) stay on the inventory pair. The person-scoped tenant
+     * portal (/housing) checks neither — a tenant is not a workspace member.
+     */
+    VIEW_HOUSING = 'VIEW_HOUSING',
+    MANAGE_HOUSING = 'MANAGE_HOUSING',
     VIEW_INVOICING = 'VIEW_INVOICING',
     MANAGE_INVOICING = 'MANAGE_INVOICING',
     VIEW_CATALOG = 'VIEW_CATALOG',
@@ -203,7 +213,7 @@ const PEOPLE_OPS: WorkspacePermission[] = [
 
 /**
  * The accounting surface: dashboard, wallets, chart of accounts, inventory,
- * rentals, invoices, products, and the reports page.
+ * rentals, housing, invoices, products, and the reports page.
  */
 const ACCOUNTING: WorkspacePermission[] = [
     P.VIEW_WALLET_BALANCES,
@@ -213,6 +223,10 @@ const ACCOUNTING: WorkspacePermission[] = [
     P.VIEW_FINANCIAL_REPORTS,
     P.VIEW_INVENTORY,
     P.MANAGE_INVENTORY,
+    // Granted alongside inventory so every role that ran housing under the old
+    // inventory pair keeps exactly the same access after the split.
+    P.VIEW_HOUSING,
+    P.MANAGE_HOUSING,
     P.VIEW_INVOICING,
     P.MANAGE_INVOICING,
     P.VIEW_CATALOG,

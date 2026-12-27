@@ -13,6 +13,12 @@ import { PostingService } from '../../core/ledger/posting.service';
 import { buildObligationJournal } from '../../core/ledger/rules/obligation.rules';
 import { withFinancialTransaction } from '../../core/db/transaction';
 import { acquireLocks } from '../../core/db/locks';
+import {
+    ensureOrAutoUnlockFeature,
+    previewAutoUnlockForWorkspaces,
+} from '../../core/features/auto-unlock';
+import { assertCounterpartyFeature } from '../../core/features/feature-access';
+import { WORKSPACE_FEATURE_RESOLVE_SELECT } from '../../core/features/feature-resolver.service';
 import { NotificationsService, NotificationJobData } from '../notifications/notifications.service';
 import {
     CreatePeerLinkDto,
@@ -160,7 +166,7 @@ export class PeerLinksService {
         // be a lie the counterparty reads.
         const queued: Array<NotificationJobData & { workspaceId: string }> = [];
 
-        const link = await withFinancialTransaction(this.prisma, async (tx) => {
+        const { link, autoUnlockedFeatures } = await withFinancialTransaction(this.prisma, async (tx) => {
             const pending = await tx.peerLink.findUnique({ where: { id: peerLinkId } });
             if (!pending) throw new NotFoundError('Peer link');
             if (pending.counterpartyUserId !== userId) {
@@ -203,6 +209,26 @@ export class PeerLinksService {
             if (!initiatorBook.isActive) {
                 throw new AppError('The initiator\'s book is no longer active', 400, 'BOOK_INACTIVE');
             }
+            // The loan goes on their books as well as the accepter's.
+            await assertCounterpartyFeature(
+                { workspaceId: initiatorBook.workspaceId, userId: pending.initiatorUserId },
+                'OBLIGATIONS.PEER_LINKS',
+                'The person who sent this loan can no longer use Peer loans in that workspace, '
+                    + 'so it cannot be accepted. You can decline it.',
+                tx,
+            );
+
+            // Atomically auto-unlock OBLIGATIONS + OBLIGATIONS.PEER_LINKS inside
+            // this transaction when disabled and allowed by platform/override/RBAC
+            // guardrails. Rolls back automatically if any write below fails.
+            const { unlockedKeys } = await ensureOrAutoUnlockFeature(tx, {
+                workspaceId: cashbook.workspaceId,
+                featureKey: 'OBLIGATIONS.PEER_LINKS',
+                actor: userId,
+                reason: 'PEER_LINK_ACCEPTED',
+                triggerResource: 'peer_link',
+                triggerResourceId: pending.id,
+            });
 
             // Claim the link BEFORE building anything on top of it. The status
             // filter inside the where-clause is the atomic guard: a second
@@ -305,7 +331,7 @@ export class PeerLinksService {
                 },
             );
 
-            return updated;
+            return { link: updated, autoUnlockedFeatures: unlockedKeys };
         }).catch((error) => {
             // The PENDING-guarded update found no row: another request decided
             // this link between our read and our write.
@@ -317,7 +343,10 @@ export class PeerLinksService {
 
         for (const n of queued) NotificationsService.dispatch(n);
 
-        return this.getPeerLinkForUser(link.id, userId);
+        return {
+            ...(await this.getPeerLinkForUser(link.id, userId)),
+            autoUnlockedFeatures,
+        };
     }
 
     // ─── Decline / Cancel ────────────────────────────────
@@ -501,8 +530,15 @@ export class PeerLinksService {
         // whose role holds MANAGE_OBLIGATIONS. Filtering here keeps the picker
         // from offering a book that accept would then refuse.
         const workspaces = await this.prisma.workspace.findMany({
-            where: { OR: [{ ownerId: userId }, { members: { some: { userId } } }] },
-            select: { id: true, name: true, type: true, ownerId: true },
+            where: { isActive: true, OR: [{ ownerId: userId }, { members: { some: { userId } } }] },
+            select: {
+                id: true,
+                name: true,
+                type: true,
+                ownerId: true,
+                isActive: true,
+                features: { select: WORKSPACE_FEATURE_RESOLVE_SELECT },
+            },
         });
         const workspaceIds = workspaces.map((w) => w.id);
         if (workspaceIds.length === 0) return { data: [] };
@@ -539,12 +575,31 @@ export class PeerLinksService {
         });
 
         const wsMap = new Map(workspaces.map((w) => [w.id, w]));
+        const candidateWsIds = [...new Set(acceptable.map((b) => b.workspaceId))];
+        const previews = await previewAutoUnlockForWorkspaces(
+            this.prisma,
+            candidateWsIds.map((id) => wsMap.get(id)!),
+            userId,
+            'OBLIGATIONS.PEER_LINKS',
+            wsRole,
+        );
+
         return {
-            data: acceptable.map((b) => ({
-                ...b,
-                workspaceName: wsMap.get(b.workspaceId)?.name ?? '',
-                workspaceType: wsMap.get(b.workspaceId)?.type ?? null,
-            })),
+            data: acceptable.map((b) => {
+                const preview = previews.get(b.workspaceId);
+                return {
+                    ...b,
+                    workspaceName: wsMap.get(b.workspaceId)?.name ?? '',
+                    workspaceType: wsMap.get(b.workspaceId)?.type ?? null,
+                    willAutoUnlockFeatures: preview?.willAutoUnlockFeatures ?? [],
+                    ...(preview?.autoUnlockBlockedReason
+                        ? {
+                              autoUnlockBlockedReason: preview.autoUnlockBlockedReason,
+                              autoUnlockBlockedMessage: preview.autoUnlockBlockedMessage,
+                          }
+                        : {}),
+                };
+            }),
         };
     }
 
@@ -758,28 +813,6 @@ export class PeerLinksService {
             where: { entryId: args.entryId, status: { in: ['PENDING', 'CONFIRMED'] } },
             data: { status: 'CANCELLED', respondedAt: new Date() },
         });
-    }
-
-    // ─── User lookup ─────────────────────────────────────
-    /**
-     * Exact-email user lookup for the peer link form. Returns the bare minimum
-     * needed to address a proposal — never a search surface, and no existence
-     * oracle beyond what addressing a proposal already requires.
-     */
-    async lookupUserByEmail(email: string) {
-        const user = await this.prisma.user.findUnique({
-            where: { email: email.toLowerCase() },
-            select: { id: true, firstName: true, lastName: true, email: true, isActive: true },
-        });
-        if (!user || !user.isActive) {
-            throw new AppError('No active user found with that email', 404, 'USER_NOT_FOUND');
-        }
-        return {
-            id: user.id,
-            firstName: user.firstName,
-            lastName: user.lastName,
-            email: user.email,
-        };
     }
 
     // ─── Workspace-wide obligations (new page) ───────────

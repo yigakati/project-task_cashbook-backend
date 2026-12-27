@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import {
     AppError,
+    DetailedAppError,
     EmailNotVerifiedError,
     WorkspaceProfileIncompleteError,
     StorageQuotaExceededError,
@@ -27,6 +28,7 @@ export function errorHandler(
             usedBytes?: number;
             limitBytes?: number;
             blockers?: AccountDeletionBlocker[];
+            details?: Record<string, unknown>;
         } = {
             success: false,
             message: err.message,
@@ -53,6 +55,10 @@ export function errorHandler(
             // What stands in the way, so the client can say what to fix.
             ...(err instanceof AccountDeletionBlockedError && {
                 blockers: err.blockers,
+            }),
+            // Structured context (feature, reason, missing keys...).
+            ...(err instanceof DetailedAppError && {
+                details: err.details,
             }),
         };
 

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { CatalogController } from './catalog.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { validate } from '../../middlewares/validate';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
@@ -17,6 +18,7 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(CatalogController);
 
 router.use(authenticate as any);
+router.use(requireFeature('INVOICING.CATALOG') as any);
 
 // ─── Tax Routes ────────────────────────────────────────
 

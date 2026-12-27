@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { accentColorSchema } from '../workspace-branding/workspace-branding.dto';
 import { invoiceTemplateIds, invoiceCustomizationSchema } from './invoice-templates';
 
 const decimalString = z
@@ -124,10 +125,7 @@ export const updateInvoiceSettingsSchema = z.object({
      */
     logoUrl: z.string().url().nullable().optional(),
     artworkUrl: z.null().optional(),
-    accentColor: z
-        .string()
-        .regex(/^#[0-9a-f]{6}$/i, 'Use a six-digit hex colour, e.g. #4F46E5')
-        .optional(),
+    accentColor: accentColorSchema.optional(),
     template: z.enum(invoiceTemplateIds).optional(),
     customization: invoiceCustomizationSchema.optional(),
     version: z.number().int().positive().optional(),

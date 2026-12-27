@@ -5,4 +5,8 @@ export const updateProfileSchema = z.object({
     lastName: z.string().min(1).max(100).optional(),
 });
 
+export const userLookupQuerySchema = z.object({
+    email: z.string().email('A valid email is required'),
+});
+
 export type UpdateProfileDto = z.infer<typeof updateProfileSchema>;

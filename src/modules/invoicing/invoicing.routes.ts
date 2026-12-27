@@ -2,7 +2,9 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { InvoicingController } from './invoicing.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { validate } from '../../middlewares/validate';
+import { uuidParams } from '../../middlewares/uuidParam';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
 import {
@@ -20,6 +22,7 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(InvoicingController);
 
 router.use(authenticate as any);
+router.use(requireFeature('INVOICING') as any);
 
 // ─── Reporting (BEFORE /:invoiceId to avoid route conflict) ─
 
@@ -97,11 +100,13 @@ router.post(
 router.get(
     '/:invoiceId/document',
     requireWorkspaceMember(WorkspacePermission.VIEW_INVOICING) as any,
+    validate(uuidParams('invoiceId'), 'params'),
     controller.invoiceDocument.bind(controller) as any,
 );
 router.get(
     '/:invoiceId/pdf',
     requireWorkspaceMember(WorkspacePermission.VIEW_INVOICING) as any,
+    validate(uuidParams('invoiceId'), 'params'),
     controller.invoicePdf.bind(controller) as any,
 );
 
@@ -124,12 +129,14 @@ router.post(
 router.get(
     '/:invoiceId',
     requireWorkspaceMember(WorkspacePermission.VIEW_INVOICING) as any,
+    validate(uuidParams('invoiceId'), 'params'),
     controller.getInvoice.bind(controller) as any,
 );
 
 router.patch(
     '/:invoiceId',
     requireWorkspaceMember(WorkspacePermission.MANAGE_INVOICING) as any,
+    validate(uuidParams('invoiceId'), 'params'),
     validate(updateInvoiceSchema),
     controller.updateInvoice.bind(controller) as any,
 );
@@ -137,6 +144,7 @@ router.patch(
 router.delete(
     '/:invoiceId',
     requireWorkspaceMember(WorkspacePermission.MANAGE_INVOICING) as any,
+    validate(uuidParams('invoiceId'), 'params'),
     controller.deleteInvoice.bind(controller) as any,
 );
 
@@ -145,6 +153,7 @@ router.delete(
 router.post(
     '/:invoiceId/send',
     requireWorkspaceMember(WorkspacePermission.MANAGE_INVOICING) as any,
+    validate(uuidParams('invoiceId'), 'params'),
     validate(sendInvoiceSchema),
     controller.sendInvoice.bind(controller) as any,
 );
@@ -152,6 +161,7 @@ router.post(
 router.post(
     '/:invoiceId/void',
     requireWorkspaceMember(WorkspacePermission.MANAGE_INVOICING) as any,
+    validate(uuidParams('invoiceId'), 'params'),
     controller.voidInvoice.bind(controller) as any,
 );
 

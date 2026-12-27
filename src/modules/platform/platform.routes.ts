@@ -9,10 +9,15 @@ import { requireSuperAdmin } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
 import {
+    platformAnalyticsQuerySchema,
     setWorkspaceFeatureSchema,
     setReferralAgentSchema,
+    updatePlatformFeatureSchema,
     updatePlatformSettingsSchema,
 } from './platform.dto';
+import { PlatformFeaturesService } from './platform-features.service';
+import { AuthenticatedRequest } from '../../core/types';
+import { NextFunction, RequestHandler, Response } from 'express';
 
 const router = Router();
 const controller = container.resolve(PlatformController);
@@ -21,19 +26,59 @@ router.use(authenticate as any);
 router.use(requireSuperAdmin() as any);
 
 router.get('/stats', controller.getStats.bind(controller) as any);
+router.get(
+    '/analytics',
+    validate(platformAnalyticsQuerySchema, 'query'),
+    controller.getAnalytics.bind(controller) as any,
+);
 
 router.get('/users', controller.listUsers.bind(controller) as any);
 router.patch('/users/:userId/toggle-status', controller.toggleUserStatus.bind(controller) as any);
 
 router.get('/workspaces', controller.listWorkspaces.bind(controller) as any);
 
-// Unlocking a module for one organisation. The only write this module has ever
-// had against a workspace — everything else here is read-only by design.
+// ─── Feature catalog (docs §5.4) ───────────────────────
+const features = () => container.resolve(PlatformFeaturesService);
+const handle =
+    (fn: (req: AuthenticatedRequest) => Promise<unknown>, message?: string): RequestHandler =>
+    async (req, res: Response, next: NextFunction) => {
+        try {
+            const data = await fn(req as AuthenticatedRequest);
+            res.json({ success: true, ...(message ? { message } : {}), data });
+        } catch (error) {
+            next(error);
+        }
+    };
+
+router.get(
+    '/workspaces/:workspaceId/features',
+    validate(uuidParams('workspaceId'), 'params'),
+    handle((req) => features().getWorkspaceFeatures(req.params.workspaceId as string)),
+);
+
+// A platform override on one organisation's feature: `{ featureKey,
+// adminOverride, reason? }` for any toggleable feature, or the legacy
+// `{ feature: 'TICKETING', enabled }` format retained for older clients.
 router.patch(
     '/workspaces/:workspaceId/features',
     validate(uuidParams('workspaceId'), 'params'),
     validate(setWorkspaceFeatureSchema),
     controller.setWorkspaceFeature.bind(controller) as any,
+);
+
+router.get('/features', handle(() => features().listPlatformFeatures()));
+router.patch(
+    '/features/:featureKey',
+    validate(updatePlatformFeatureSchema),
+    handle(
+        (req) =>
+            features().updatePlatformFeature(
+                req.params.featureKey as string,
+                req.body,
+                req.user.userId,
+            ),
+        'Feature updated',
+    ),
 );
 
 // ─── Platform-wide settings ────────────────────────────

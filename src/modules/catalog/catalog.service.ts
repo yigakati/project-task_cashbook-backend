@@ -1,4 +1,5 @@
 import { injectable, inject } from 'tsyringe';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
 import { PrismaClient, ProductServiceType } from '@prisma/client';
 import { CatalogRepository } from './catalog.repository';
 import { NotFoundError, AppError } from '../../core/errors/AppError';
@@ -134,6 +135,11 @@ export class CatalogService {
         let resolvedType = dto.type as ProductServiceType;
 
         // Link inventory for sellable goods (PRODUCT) or rent-only assets (SERVICE)
+        // Linking a product to stock is an Inventory capability; products
+        // without a link work with Inventory off.
+        if (dto.inventoryItemId) {
+            await assertWorkspaceFeature(workspaceId, 'INVENTORY', userId);
+        }
         if (dto.inventoryItemId) {
             const invItem = await this.prisma.inventoryItem.findUnique({
                 where: { id: dto.inventoryItemId },
@@ -235,6 +241,9 @@ export class CatalogService {
             assertSameCurrency(nextCurrency, dto.currency, 'workspace base vs catalog item');
         }
 
+        if (dto.inventoryItemId) {
+            await assertWorkspaceFeature(workspaceId, 'INVENTORY', userId);
+        }
         const linkedInventoryId =
             dto.inventoryItemId !== undefined
                 ? dto.inventoryItemId

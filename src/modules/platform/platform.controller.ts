@@ -1,10 +1,12 @@
-import { injectable } from 'tsyringe';
+import { container, injectable } from 'tsyringe';
+import { PlatformFeaturesService } from './platform-features.service';
 import { Response, NextFunction } from 'express';
 import { StatusCodes } from 'http-status-codes';
 import { PlatformService } from './platform.service';
 import { PlatformSettingsService } from './platform-settings.service';
 import { gbToBytes } from '../storage/storage-quota.service';
 import { AuthenticatedRequest } from '../../core/types';
+import type { PlatformAnalyticsRange } from './platform.dto';
 
 const page = (v: unknown) => Math.max(1, Number(v) || 1);
 const limit = (v: unknown) => Math.min(100, Math.max(1, Number(v) || 20));
@@ -20,6 +22,15 @@ export class PlatformController {
         try {
             const data = await this.service.getStats();
             res.status(StatusCodes.OK).json({ success: true, message: 'Platform stats', data });
+        } catch (error) {
+            next(error);
+        }
+    }
+
+    async getAnalytics(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+        try {
+            const data = await this.service.getAnalytics(req.query.range as PlatformAnalyticsRange);
+            res.status(StatusCodes.OK).json({ success: true, message: 'Platform analytics', data });
         } catch (error) {
             next(error);
         }
@@ -91,6 +102,21 @@ export class PlatformController {
         req: AuthenticatedRequest, res: Response, next: NextFunction,
     ): Promise<void> {
         try {
+            if ('featureKey' in req.body) {
+                const data = await container
+                    .resolve(PlatformFeaturesService)
+                    .setWorkspaceFeatureOverride(
+                        req.params.workspaceId as string,
+                        req.body,
+                        req.user.userId,
+                    );
+                res.status(StatusCodes.OK).json({
+                    success: true,
+                    message: `${data.featureKey} override set to ${data.adminOverride}`,
+                    data,
+                });
+                return;
+            }
             const data = await this.service.setWorkspaceFeature({
                 workspaceId: req.params.workspaceId as string,
                 feature: req.body.feature,

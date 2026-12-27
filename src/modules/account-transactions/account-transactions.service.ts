@@ -1,4 +1,5 @@
 import { injectable, inject } from 'tsyringe';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
 import { PrismaClient, TransactionSourceType, InventoryReferenceType } from '@prisma/client';
 import { AccountTransactionsRepository } from './account-transactions.repository';
 import { CreateAccountTransactionBody, UpdateAccountTransactionBody } from './account-transactions.dto';
@@ -85,6 +86,11 @@ export class AccountTransactionsService {
 
             if (account.archivedAt) {
                 throw new AppError('Cannot create transactions for an archived account', 400, 'ACCOUNT_ARCHIVED');
+            }
+
+            // Stock movements are an Inventory capability (docs §7.2).
+            if (data.inventoryItems?.length) {
+                await assertWorkspaceFeature(workspaceId, 'INVENTORY', userId, { db: tx });
             }
 
             if (data.accountCategoryId) {
@@ -222,6 +228,12 @@ export class AccountTransactionsService {
             const transaction = await tx.accountTransaction.findUnique({ where: { id } });
             if (!transaction || transaction.workspaceId !== workspaceId || transaction.accountId !== accountId) {
                 throw new NotFoundError('Account Transaction');
+            }
+
+            // Adding stock movements needs Inventory; clearing or leaving them
+            // out does not, so the old movements can always be reversed.
+            if (data.inventoryItems?.length) {
+                await assertWorkspaceFeature(workspaceId, 'INVENTORY', userId, { db: tx });
             }
 
             if (transaction.sourceType !== TransactionSourceType.DIRECT) {

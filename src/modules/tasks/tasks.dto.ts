@@ -102,7 +102,8 @@ export const reviewTaskReportSchema = z.object({
 export const assignmentRequestQuerySchema = z.object({
     taskId: z.string().uuid().optional(),
     status: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN']).optional(),
-    mine: z.coerce.boolean().optional(),
+    // Not z.coerce.boolean(), which reads the text "false" as true.
+    mine: z.enum(['true', 'false']).transform(v => v === 'true').optional(),
 });
 
 export type RequestAssignmentDto = z.infer<typeof requestAssignmentSchema>;

@@ -101,6 +101,13 @@ import { ChartOfAccountsService } from '../modules/chart-of-accounts/chart-of-ac
 import { PostingService } from '../core/ledger/posting.service';
 import { LedgerIntegrityService } from '../core/ledger/integrity.service';
 
+// Feature control: the resolver holds the process-wide platform cache, so it
+// must be one instance for the whole app.
+import { FeatureResolverService } from '../core/features/feature-resolver.service';
+import { FeatureBootstrapService } from '../core/features/feature-bootstrap.service';
+container.registerSingleton(FeatureResolverService);
+container.registerSingleton(FeatureBootstrapService);
+
 container.registerSingleton(AuthService);
 container.registerSingleton(CashbooksService);
 container.registerSingleton(CategoriesService);

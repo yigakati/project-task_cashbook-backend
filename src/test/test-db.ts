@@ -20,6 +20,7 @@
 import 'reflect-metadata';
 import { config as loadEnv } from 'dotenv';
 import path from 'node:path';
+import { FEATURE_CATALOG } from '../core/features/feature-catalog';
 
 export const ROOT = path.resolve(__dirname, '..', '..');
 
@@ -150,5 +151,27 @@ export async function truncatePublicTables(prisma: {
     await prisma.$transaction([
         prisma.$executeRawUnsafe(`SET LOCAL app.allow_ledger_maintenance = 'on'`),
         prisma.$executeRawUnsafe(`TRUNCATE TABLE ${list} RESTART IDENTITY CASCADE`),
+        // platform_features is reference data the app expects at boot (the
+        // migration seeds it, FeatureBootstrapService tops it up); put it back
+        // so every test starts from the shipped catalog.
+        ...(tables.includes('platform_features')
+            ? [prisma.$executeRawUnsafe(platformFeatureSeedSql())]
+            : []),
     ]);
+}
+
+/** The catalog as one INSERT, parents first; mirrors syncPlatformFeatureCatalog. */
+function platformFeatureSeedSql(): string {
+    const q = (v: string | null) => (v === null ? 'NULL' : `'${v.replace(/'/g, "''")}'`);
+    const rows = FEATURE_CATALOG.map(
+        (d) =>
+            `(${q(d.key)}, ${q(d.parentKey)}, '${d.initialLifecycle}', '${d.activationMode}', ` +
+            `${d.allowPersonal}, ${d.allowBusiness}, ${d.defaultPersonal}, ${d.defaultBusiness}, ` +
+            `${d.initialLifecycle === 'PUBLISHED' ? 'CURRENT_TIMESTAMP' : 'NULL'}, CURRENT_TIMESTAMP)`,
+    );
+    return (
+        'INSERT INTO "platform_features" ("key", "parent_key", "lifecycle", "activation_mode", ' +
+        '"allow_personal", "allow_business", "default_personal", "default_business", ' +
+        `"published_at", "updated_at") VALUES ${rows.join(', ')} ON CONFLICT ("key") DO NOTHING`
+    );
 }

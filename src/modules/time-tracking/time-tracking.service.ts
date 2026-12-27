@@ -1,4 +1,5 @@
 import { injectable, inject } from 'tsyringe';
+import { assertWorkspaceFeature, checkWorkspaceFeature } from '../../core/features/feature-access';
 import {
     Prisma,
     AttendanceFlagType,
@@ -229,6 +230,13 @@ export class TimeTrackingService {
             where: { workspaceId },
             select: { geofenceEnforcement: true, allowTaskSiteClockIn: true },
         });
+        // Task sites are a Projects & Tasks capability: with that module off,
+        // clock-in still works from the workspace's ordinary sites.
+        const taskSitesOn = Boolean(
+            settings?.allowTaskSiteClockIn
+                && taskId
+                && (await checkWorkspaceFeature(workspaceId, 'PROJECTS_TASKS', userId)).enabled,
+        );
 
         const sites = await this.prisma.attendanceSite.findMany({
             where: {
@@ -236,7 +244,7 @@ export class TimeTrackingService {
                 isActive: true,
                 OR: [
                     { taskId: null },
-                    ...(settings?.allowTaskSiteClockIn && taskId
+                    ...(taskSitesOn
                         ? [{
                             taskId,
                             task: { assignments: { some: { userId } } },
@@ -429,6 +437,8 @@ export class TimeTrackingService {
             throw new AppError('endTime must be after startTime', 400, 'INVALID_TIME_RANGE');
         }
 
+        // Every time entry is logged against a task or project (docs §2.3).
+        await assertWorkspaceFeature(workspaceId, 'PROJECTS_TASKS', userId);
         const { taskId, projectId } = await this.resolveTimeTarget(
             workspaceId,
             userId,
@@ -507,6 +517,11 @@ export class TimeTrackingService {
             throw new AppError('endTime must be after startTime', 400, 'INVALID_TIME_RANGE');
         }
 
+        // Re-pointing an entry at a task or project needs Projects & Tasks;
+        // correcting the times or notes of an existing entry does not.
+        if (dto.taskId || dto.projectId) {
+            await assertWorkspaceFeature(workspaceId, 'PROJECTS_TASKS', userId);
+        }
         let taskId = dto.taskId !== undefined ? dto.taskId : entry.taskId;
         let projectId = dto.projectId !== undefined ? dto.projectId : entry.projectId;
         if (dto.taskId !== undefined && dto.projectId === undefined) {
@@ -819,6 +834,7 @@ export class TimeTrackingService {
     // ─── Timer ────────────────────────────────────────────────
     async startTimer(workspaceId: string, userId: string, dto: StartTimerDto) {
         await this.assertWorkspaceMember(workspaceId, userId);
+        await assertWorkspaceFeature(workspaceId, 'PROJECTS_TASKS', userId);
 
         const { taskId, projectId } = await this.resolveTimeTarget(
             workspaceId,

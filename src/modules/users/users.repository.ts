@@ -23,6 +23,7 @@ export class UsersRepository {
                 // this to a `hasPassword` boolean before it reaches a response.
                 passwordHash: true,
                 linkedIdentities: { select: { provider: true } },
+                referralAgent: { select: { isActive: true } },
             },
         });
     }
@@ -47,6 +48,7 @@ export class UsersRepository {
                 // frontend's cache update silently dropping those fields.
                 passwordHash: true,
                 linkedIdentities: { select: { provider: true } },
+                referralAgent: { select: { isActive: true } },
             },
         });
     }

@@ -100,6 +100,39 @@ export class RateLimitError extends AppError {
     }
 }
 
+/**
+ * An operational error that carries structured `details` for the client
+ * (which feature, which keys are missing, ...). The error handler sends
+ * `details` alongside `code` and `message`.
+ */
+export class DetailedAppError extends AppError {
+    public readonly details: Record<string, unknown>;
+
+    constructor(
+        message: string,
+        statusCode: number,
+        code: string,
+        details: Record<string, unknown>,
+    ) {
+        super(message, statusCode, code);
+        this.details = details;
+    }
+}
+
+/**
+ * A feature this request needs is not active for the caller here (docs §5.5).
+ * Always a 403: hidden/unpublished features are answered with a plain
+ * NotFoundError instead, so they cannot be probed.
+ */
+export class FeatureDisabledError extends DetailedAppError {
+    constructor(
+        message: string,
+        details: { feature: string; reason: string; statusMessage: string | null },
+    ) {
+        super(message, StatusCodes.FORBIDDEN, 'FEATURE_DISABLED', details);
+    }
+}
+
 /** Something that has to be resolved before an account can be deleted. */
 export interface AccountDeletionBlocker {
     code: 'SUPER_ADMIN' | 'OWNS_SHARED_WORKSPACE';

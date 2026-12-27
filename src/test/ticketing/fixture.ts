@@ -14,7 +14,7 @@ import { provisionWorkspaceAccounting, ensureWalletLedgerAccount } from '../../c
 import { TicketingConfigService } from '../../modules/ticketing/ticketing-config.service';
 import { TicketingService, DeskActor } from '../../modules/ticketing/ticketing.service';
 import { MembershipsService } from '../../modules/ticketing/memberships.service';
-import { WorkspaceRole, StaffTag, FeatureKey } from '../../core/types';
+import { WorkspaceRole, StaffTag } from '../../core/types';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
 import { ticketDeskCapabilities } from '../../core/authz/ticketing-access';
 
@@ -62,7 +62,7 @@ export async function buildGate(options: GateOptions = {}): Promise<GateFixture>
     const owner = await createUser();
     const attendant = await createUser();
     const otherAttendant = await createUser();
-    const workspace = await createWorkspace(owner.id);
+    const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
 
     await addWorkspaceMember(workspace.id, attendant.id, WorkspaceRole.MEMBER);
     await addWorkspaceMember(workspace.id, otherAttendant.id, WorkspaceRole.MEMBER);
@@ -75,7 +75,7 @@ export async function buildGate(options: GateOptions = {}): Promise<GateFixture>
     await testPrisma.workspaceFeature.create({
         data: {
             workspaceId: workspace.id,
-            feature: FeatureKey.TICKETING,
+            featureKey: 'TICKETING',
             enabledById: owner.id,
         },
     });

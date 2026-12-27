@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { TimeTrackingController } from './time-tracking.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
 import { validate } from '../../middlewares/validate';
@@ -25,6 +26,7 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(TimeTrackingController);
 
 router.use(authenticate as any);
+router.use(requireFeature('TIME_ATTENDANCE') as any);
 
 /*
  * USE_TIME_TRACKING is held by every role: everyone clocks in and logs their own

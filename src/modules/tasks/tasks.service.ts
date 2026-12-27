@@ -71,10 +71,15 @@ export class TasksService {
         throw new AuthorizationError('You do not have access to this task');
     }
 
+    /** Runs every task in the workspace, or the project this one belongs to. */
+    private async managesTask(task: { projectId: string | null }, workspaceId: string, userId: string) {
+        if (await this.isWorkspaceManager(workspaceId, userId)) return true;
+        return Boolean(task.projectId && await this.isProjectManager(task.projectId, userId));
+    }
+
     private async assertCanWriteTask(task: any, workspaceId: string, userId: string) {
-        if (await this.isWorkspaceManager(workspaceId, userId)) return;
         if (task.createdById === userId) return;
-        if (task.projectId && await this.isProjectManager(task.projectId, userId)) return;
+        if (await this.managesTask(task, workspaceId, userId)) return;
         throw new AuthorizationError('Insufficient permissions to modify this task');
     }
 
@@ -93,6 +98,40 @@ export class TasksService {
     private async assertCanApproveTaskWork(task: any, workspaceId: string, userId: string) {
         if (!(await this.canApproveTaskWork(task, workspaceId, userId))) {
             throw new AuthorizationError('You cannot approve work on this task');
+        }
+    }
+
+    private async assertCanSetStatus(
+        task: any,
+        status: TaskStatus,
+        workspaceId: string,
+        userId: string,
+    ) {
+        // IN_REVIEW is reached by submitting a report and left by deciding one.
+        // Letting it be set directly would route around the review entirely.
+        if (status === TaskStatus.IN_REVIEW) {
+            throw new AppError(
+                'Submit an end-of-task report to send this for review.',
+                400,
+                'USE_TASK_REPORT',
+            );
+        }
+
+        // An assignee marks work finished by reporting on it; only an approver
+        // closes it. Managers may still set any status directly, because they
+        // are the ones who would otherwise have to unpick a mistake.
+        if (status === TaskStatus.DONE
+            && !(await this.canApproveTaskWork(task, workspaceId, userId))) {
+            throw new AuthorizationError(
+                'Submit an end-of-task report instead — a manager marks the task done when they approve it.',
+            );
+        }
+
+        if (task.status === TaskStatus.IN_REVIEW
+            && !(await this.canApproveTaskWork(task, workspaceId, userId))) {
+            throw new AuthorizationError(
+                'This task is awaiting review. A manager has to decide the report before it moves again.',
+            );
         }
     }
 
@@ -180,7 +219,7 @@ export class TasksService {
         );
         const totalPages = Math.ceil(total / limit);
         return {
-            data: tasks,
+            data: await this.repo.withMyProjectRole(tasks, userId),
             pagination: {
                 page,
                 limit,
@@ -195,7 +234,8 @@ export class TasksService {
     async getTask(taskId: string, workspaceId: string, userId: string) {
         const task = await this.getTaskInWorkspace(taskId, workspaceId);
         await this.assertCanViewTask(task, workspaceId, userId);
-        return task;
+        const [withRole] = await this.repo.withMyProjectRole([task], userId);
+        return withRole;
     }
 
     // ─── Create ───────────────────────────────────────────────
@@ -242,8 +282,14 @@ export class TasksService {
         const task = await this.getTaskInWorkspace(taskId, workspaceId);
         await this.assertCanWriteTask(task, workspaceId, userId);
 
-        if (dto.projectId !== undefined && dto.projectId) {
+        // Only a move needs checking: a form sends the project it already has.
+        if (dto.projectId && dto.projectId !== task.projectId) {
             await this.assertCanCreateInProject(dto.projectId, workspaceId, userId);
+        }
+
+        // The same rules as changeStatus: editing a task is not a way round them.
+        if (dto.status && dto.status !== task.status) {
+            await this.assertCanSetStatus(task, dto.status, workspaceId, userId);
         }
 
         const data: any = {
@@ -287,32 +333,7 @@ export class TasksService {
         const isAssignee = task.assignments.some((a: any) => a.userId === userId);
         if (!isAssignee) await this.assertCanWriteTask(task, workspaceId, userId);
 
-        // IN_REVIEW is reached by submitting a report and left by deciding one.
-        // Letting it be set directly would route around the review entirely.
-        if (dto.status === TaskStatus.IN_REVIEW) {
-            throw new AppError(
-                'Submit an end-of-task report to send this for review.',
-                400,
-                'USE_TASK_REPORT',
-            );
-        }
-
-        // An assignee marks work finished by reporting on it; only an approver
-        // closes it. Managers may still set any status directly, because they
-        // are the ones who would otherwise have to unpick a mistake.
-        if (dto.status === TaskStatus.DONE
-            && !(await this.canApproveTaskWork(task, workspaceId, userId))) {
-            throw new AuthorizationError(
-                'Submit an end-of-task report instead — a manager marks the task done when they approve it.',
-            );
-        }
-
-        if (task.status === TaskStatus.IN_REVIEW
-            && !(await this.canApproveTaskWork(task, workspaceId, userId))) {
-            throw new AuthorizationError(
-                'This task is awaiting review. A manager has to decide the report before it moves again.',
-            );
-        }
+        await this.assertCanSetStatus(task, dto.status, workspaceId, userId);
 
         const statusData: any = { status: dto.status };
         // completedAt when entering DONE; clear when reopening
@@ -495,8 +516,7 @@ export class TasksService {
         const comment = await this.prisma.taskComment.findUnique({ where: { id: commentId } });
         if (!comment || comment.taskId !== taskId) throw new NotFoundError('Comment');
 
-        const isWsManager = await this.isWorkspaceManager(workspaceId, userId);
-        if (comment.authorId !== userId && !isWsManager) {
+        if (comment.authorId !== userId && !(await this.managesTask(task, workspaceId, userId))) {
             throw new AuthorizationError('You can only delete your own comments');
         }
 
@@ -778,14 +798,22 @@ export class TasksService {
         userId: string,
         query: { taskId?: string; status?: ApprovalStatus; mine?: boolean },
     ) {
-        const canApprove = await this.can(workspaceId, userId, WorkspacePermission.APPROVE_TASK_WORK);
+        const canApproveAll = !query.mine
+            && await this.can(workspaceId, userId, WorkspacePermission.APPROVE_TASK_WORK);
+        // Anyone may read their own. Beyond that, whoever could decide a
+        // request sees it: canApproveTaskWork, as a filter.
+        const visible: Prisma.TaskAssignmentRequestWhereInput[] = [{ requesterId: userId }];
+        if (!query.mine) {
+            visible.push({
+                task: { project: { members: { some: { userId, role: ProjectRole.PROJECT_MANAGER } } } },
+            });
+        }
         return this.prisma.taskAssignmentRequest.findMany({
             where: {
                 workspaceId,
                 status: query.status,
                 taskId: query.taskId,
-                // Anyone may read their own; only approvers see everyone's.
-                requesterId: canApprove && !query.mine ? undefined : userId,
+                OR: canApproveAll ? undefined : visible,
             },
             include: {
                 task: { select: { id: true, title: true, status: true, projectId: true } },

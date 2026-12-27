@@ -85,11 +85,11 @@ export async function resolveSchedule(
     ]);
 
     const schedule = schedules[0];
-    if (!schedule) return { ...NO_SCHEDULE, isHoliday: Boolean(holiday) };
+    const isHoliday = Boolean(holiday);
+    if (!schedule) return { ...NO_SCHEDULE, isHoliday, isWorkingDay: !isHoliday };
 
     const weekday = clock.isoWeekday(businessDate);
     const isScheduledDay = schedule.workingDays.includes(weekday);
-    const isHoliday = Boolean(holiday);
     const isWorkingDay = isScheduledDay && !isHoliday;
 
     return {

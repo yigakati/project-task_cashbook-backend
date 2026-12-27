@@ -484,6 +484,13 @@ export class StorageQuotaService {
         return { data, total, page: params.page, limit: params.limit };
     }
 
+    /** How many requests are waiting for a superadmin's decision. */
+    async pendingRequestCount() {
+        return this.prisma.storageQuotaRequest.count({
+            where: { status: StorageRequestStatus.PENDING },
+        });
+    }
+
     async decideRequest(
         requestId: string,
         actorId: string,

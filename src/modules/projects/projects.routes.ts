@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { ProjectsController } from './projects.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { uuidParams } from '../../middlewares/uuidParam';
@@ -18,6 +19,7 @@ const router = Router({ mergeParams: true });
 const controller = container.resolve(ProjectsController);
 
 router.use(authenticate as any);
+router.use(requireFeature('PROJECTS_TASKS') as any);
 
 /*
  * Route gating, in two tiers.

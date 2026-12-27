@@ -20,7 +20,7 @@ import { resetDatabase, testPrisma } from '../setup';
 import { resolveService } from '../container';
 import { createUser, createWorkspace, addWorkspaceMember } from '../factories';
 import { MembersService } from '../../modules/members/members.service';
-import { WorkspaceRole, StaffTag, FeatureKey } from '../../core/types';
+import { WorkspaceRole, StaffTag } from '../../core/types';
 import { WorkspacePermission as P } from '../../core/types/workspace-permissions';
 import {
     ticketDeskCapabilities,
@@ -106,9 +106,9 @@ describe('ticketDeskCapabilities', () => {
 describe('the feature gate', () => {
     beforeEach(resetDatabase);
 
-    it('answers 404 for an organisation that was never granted ticketing', async () => {
+    it('refuses a business that has not switched ticketing on, saying why', async () => {
         const owner = await createUser();
-        const workspace = await createWorkspace(owner.id);
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
 
         expect(await isTicketingEnabled(testPrisma, workspace.id)).toBe(false);
 
@@ -116,16 +116,34 @@ describe('the feature gate', () => {
             .get(`/api/v1/workspaces/${workspace.id}/ticketing/today`)
             .set('Cookie', await cookieFor(owner.id, owner.email));
 
-        // 404 rather than 403: an org without the module should not be able to
-        // tell that the module exists.
-        expect(response.status).toBe(404);
+        // Ticketing is a published self-serve module (off by default), so its
+        // own members are told it is switched off rather than shown a 404.
+        expect(response.status).toBe(403);
+        expect(response.body.code).toBe('FEATURE_DISABLED');
+        expect(response.body.details).toMatchObject({
+            feature: 'TICKETING',
+            reason: 'WORKSPACE_DISABLED',
+        });
+    });
+
+    it('refuses an outsider as an outsider, without revealing whether ticketing is on', async () => {
+        const owner = await createUser();
+        const outsider = await createUser();
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
+
+        const response = await request(app)
+            .get(`/api/v1/workspaces/${workspace.id}/ticketing/today`)
+            .set('Cookie', await cookieFor(outsider.id, outsider.email));
+
+        expect(response.status).toBe(403);
+        expect(response.body.code).not.toBe('FEATURE_DISABLED');
     });
 
     it('lets the owner in once a superadmin unlocks it', async () => {
         const owner = await createUser();
-        const workspace = await createWorkspace(owner.id);
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await testPrisma.workspaceFeature.create({
-            data: { workspaceId: workspace.id, feature: FeatureKey.TICKETING, enabledById: owner.id },
+            data: { workspaceId: workspace.id, featureKey: 'TICKETING', enabledById: owner.id },
         });
 
         const response = await request(app)
@@ -139,10 +157,10 @@ describe('the feature gate', () => {
     it('keeps an untagged member out even when the org has ticketing', async () => {
         const owner = await createUser();
         const member = await createUser();
-        const workspace = await createWorkspace(owner.id);
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await addWorkspaceMember(workspace.id, member.id, WorkspaceRole.MEMBER);
         await testPrisma.workspaceFeature.create({
-            data: { workspaceId: workspace.id, feature: FeatureKey.TICKETING, enabledById: owner.id },
+            data: { workspaceId: workspace.id, featureKey: 'TICKETING', enabledById: owner.id },
         });
 
         const response = await request(app)
@@ -155,14 +173,14 @@ describe('the feature gate', () => {
     it('lets a tagged member work the desk but not change its settings', async () => {
         const owner = await createUser();
         const attendant = await createUser();
-        const workspace = await createWorkspace(owner.id);
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await addWorkspaceMember(workspace.id, attendant.id, WorkspaceRole.MEMBER);
         await testPrisma.workspaceMember.updateMany({
             where: { workspaceId: workspace.id, userId: attendant.id },
             data: { staffTag: StaffTag.TICKETING },
         });
         await testPrisma.workspaceFeature.create({
-            data: { workspaceId: workspace.id, feature: FeatureKey.TICKETING, enabledById: owner.id },
+            data: { workspaceId: workspace.id, featureKey: 'TICKETING', enabledById: owner.id },
         });
 
         const cookie = await cookieFor(attendant.id, attendant.email);
@@ -186,10 +204,10 @@ describe('the feature gate', () => {
     it('records the refusal, so a pattern of them is visible', async () => {
         const owner = await createUser();
         const member = await createUser();
-        const workspace = await createWorkspace(owner.id);
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
         await addWorkspaceMember(workspace.id, member.id, WorkspaceRole.MEMBER);
         await testPrisma.workspaceFeature.create({
-            data: { workspaceId: workspace.id, feature: FeatureKey.TICKETING, enabledById: owner.id },
+            data: { workspaceId: workspace.id, featureKey: 'TICKETING', enabledById: owner.id },
         });
 
         await request(app)
@@ -208,6 +226,18 @@ describe('who may put somebody on the ticket desk', () => {
     beforeEach(resetDatabase);
 
     const members = () => resolveService(MembersService);
+
+    // Staffing rules below assume the business has ticketing on.
+    it('refuses to staff a ticket desk the business has not switched on', async () => {
+        const owner = await createUser();
+        const staff = await createUser();
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
+        await addWorkspaceMember(workspace.id, staff.id, WorkspaceRole.MEMBER);
+
+        await expect(
+            members().updateMemberRole(workspace.id, staff.id, owner.id, { staffTag: 'TICKETING' } as any),
+        ).rejects.toMatchObject({ statusCode: 403, code: 'FEATURE_DISABLED' });
+    });
 
     it('lets an owner tag a member as an attendant', async () => {
         const owner = await createUser();
@@ -347,7 +377,7 @@ describe('the access endpoint answers rather than hides', () => {
 
     it('reports a workspace without the module as disabled, with a 200', async () => {
         const owner = await createUser();
-        const workspace = await createWorkspace(owner.id);
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
 
         const response = await request(app)
             .get(`/api/v1/workspaces/${workspace.id}/ticketing/access`)
@@ -363,7 +393,7 @@ describe('the access endpoint answers rather than hides', () => {
     it('still refuses someone outside the workspace', async () => {
         const owner = await createUser();
         const outsider = await createUser();
-        const workspace = await createWorkspace(owner.id);
+        const workspace = await createWorkspace(owner.id, { features: 'PLATFORM_DEFAULTS' });
 
         const response = await request(app)
             .get(`/api/v1/workspaces/${workspace.id}/ticketing/access`)

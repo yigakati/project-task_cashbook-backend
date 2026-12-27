@@ -8,6 +8,12 @@ import { assertCashbookWritable } from '../cashbooks/cashbook-state';
 import { NotFoundError, AppError, AuthorizationError } from '../../core/errors/AppError';
 import { AuditAction } from '../../core/types';
 import { withFinancialTransaction } from '../../core/db/transaction';
+import {
+    canManageWorkspaceFeaturesFromRecord,
+    ensureOrAutoUnlockFeature,
+    previewAutoUnlockForWorkspaces,
+} from '../../core/features/auto-unlock';
+import { WORKSPACE_FEATURE_RESOLVE_SELECT } from '../../core/features/feature-resolver.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { InventoryService } from './inventory.service';
 import {
@@ -208,7 +214,7 @@ export class StockTransfersService {
      * until the goods arrive.
      */
     async send(transferId: string, vendorUserId: string, dto: RespondStockRequestDto) {
-        const transfer = await withFinancialTransaction(this.prisma, async (tx) => {
+        const { transfer, autoUnlockedFeatures } = await withFinancialTransaction(this.prisma, async (tx) => {
             const pending = await tx.stockTransfer.findUnique({ where: { id: transferId } });
             if (!pending) throw new NotFoundError('Stock request');
             if (pending.senderUserId !== vendorUserId) {
@@ -230,6 +236,7 @@ export class StockTransfersService {
             const vendorWorkspaceId = dto.senderWorkspaceId;
             const workspace = await tx.workspace.findUnique({ where: { id: vendorWorkspaceId } });
             if (!workspace || !workspace.isActive) throw new NotFoundError('Workspace');
+            let membershipRole: string | null = null;
             if (workspace.ownerId !== vendorUserId) {
                 const membership = await tx.workspaceMember.findUnique({
                     where: { workspaceId_userId: { workspaceId: vendorWorkspaceId, userId: vendorUserId } },
@@ -237,6 +244,7 @@ export class StockTransfersService {
                 if (!membership || !['OWNER', 'ADMIN'].includes(membership.role)) {
                     throw new AuthorizationError('You can only send stock from a workspace you own or administer');
                 }
+                membershipRole = membership.role;
             }
 
             const item = await tx.inventoryItem.findUnique({
@@ -262,6 +270,20 @@ export class StockTransfersService {
                     'INSUFFICIENT_STOCK',
                 );
             }
+
+            const { unlockedKeys } = await ensureOrAutoUnlockFeature(tx, {
+                workspaceId: vendorWorkspaceId,
+                featureKey: 'INVENTORY.STOCK_TRANSFERS',
+                actor: vendorUserId,
+                reason: 'STOCK_TRANSFER_ACCEPTED',
+                canManageWorkspaceFeatures: canManageWorkspaceFeaturesFromRecord(
+                    workspace,
+                    vendorUserId,
+                    membershipRole,
+                ),
+                triggerResource: 'stock_transfer',
+                triggerResourceId: transferId,
+            });
 
             // Stock leaves the vendor — real COGS resolution (lots/WAC),
             // provenance pointing at this request.
@@ -308,7 +330,8 @@ export class StockTransfersService {
                 },
             });
 
-            return tx.stockTransfer.findUniqueOrThrow({ where: { id: transferId } });
+            const updated = await tx.stockTransfer.findUniqueOrThrow({ where: { id: transferId } });
+            return { transfer: updated, autoUnlockedFeatures: unlockedKeys };
         });
 
         // The requester tracks the request in the workspace it came from.
@@ -323,7 +346,7 @@ export class StockTransfersService {
             groupKey: `stock-transfer:${transfer.id}:sent`,
         });
 
-        return transfer;
+        return { ...transfer, autoUnlockedFeatures };
     }
 
     // ─── 3. Receive (requester) ──────────────────────────
@@ -804,19 +827,55 @@ export class StockTransfersService {
             })
             : null;
 
+        const wsSelect = {
+            id: true,
+            name: true,
+            type: true,
+            ownerId: true,
+            defaultCurrency: true,
+            isActive: true,
+            features: { select: WORKSPACE_FEATURE_RESOLVE_SELECT },
+        } as const;
         const [owned, adminMemberships] = await Promise.all([
             this.prisma.workspace.findMany({
                 where: { ownerId: vendorUserId, isActive: true },
-                select: { id: true, name: true, defaultCurrency: true },
+                select: wsSelect,
             }),
             this.prisma.workspaceMember.findMany({
                 where: { userId: vendorUserId, role: { in: ['OWNER', 'ADMIN'] } },
-                select: { workspace: { select: { id: true, name: true, defaultCurrency: true, isActive: true } } },
+                select: { role: true, workspace: { select: wsSelect } },
             }),
         ]);
+        const roleByWs = new Map<string, string>();
+        for (const m of adminMemberships) {
+            if (m.workspace.isActive) roleByWs.set(m.workspace.id, m.role);
+        }
         const admin = adminMemberships.map((m) => m.workspace).filter((w) => w.isActive);
         const seen = new Set<string>();
-        const workspaces = [...owned, ...admin].filter((w) => !seen.has(w.id) && seen.add(w.id));
+        const rawWorkspaces = [...owned, ...admin].filter((w) => !seen.has(w.id) && seen.add(w.id));
+        const previews = await previewAutoUnlockForWorkspaces(
+            this.prisma,
+            rawWorkspaces,
+            vendorUserId,
+            'INVENTORY.STOCK_TRANSFERS',
+            roleByWs,
+        );
+        const workspaces = rawWorkspaces.map((w) => {
+            const preview = previews.get(w.id);
+            return {
+                id: w.id,
+                name: w.name,
+                type: w.type,
+                defaultCurrency: w.defaultCurrency,
+                willAutoUnlockFeatures: preview?.willAutoUnlockFeatures ?? [],
+                ...(preview?.autoUnlockBlockedReason
+                    ? {
+                          autoUnlockBlockedReason: preview.autoUnlockBlockedReason,
+                          autoUnlockBlockedMessage: preview.autoUnlockBlockedMessage,
+                      }
+                    : {}),
+            };
+        });
 
         const wsIds = workspaces.map((w) => w.id);
         const items = wsIds.length

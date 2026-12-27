@@ -99,6 +99,7 @@ export class ProjectsService {
         const { projects, total, page, limit } = await this.repo.findByWorkspaceId(
             workspaceId,
             query,
+            userId,
             isManager ? undefined : userId,
         );
         const totalPages = Math.ceil(total / limit);
@@ -118,7 +119,10 @@ export class ProjectsService {
     async getProject(projectId: string, workspaceId: string, userId: string) {
         const project = await this.getProjectInWorkspace(projectId, workspaceId);
         await this.assertCanViewProject(projectId, workspaceId, userId);
-        return project;
+        return {
+            ...project,
+            myRole: project.members.find((member) => member.userId === userId)?.role ?? null,
+        };
     }
 
     private async assertContactInWorkspace(workspaceId: string, contactId: string | null | undefined) {

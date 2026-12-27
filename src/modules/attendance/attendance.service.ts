@@ -8,6 +8,7 @@
  * that stays behind VIEW_ALL_ATTENDANCE.
  */
 import { injectable, inject } from 'tsyringe';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
 import { PrismaClient } from '@prisma/client';
 import { AppError, NotFoundError } from '../../core/errors/AppError';
 import { AuditAction } from '../../core/types';
@@ -43,6 +44,11 @@ export class AttendanceService {
 
     async updateSettings(workspaceId: string, userId: string, dto: AttendanceSettingsPatchDto) {
         await this.getSettings(workspaceId);
+        // Clocking in from a task's site needs Projects & Tasks (docs §2.3);
+        // switching the option OFF never does.
+        if (dto.allowTaskSiteClockIn === true) {
+            await assertWorkspaceFeature(workspaceId, 'PROJECTS_TASKS', userId);
+        }
         const updated = await this.prisma.attendanceSettings.update({
             where: { workspaceId },
             data: dto,
@@ -75,6 +81,9 @@ export class AttendanceService {
     }
 
     async createSite(workspaceId: string, userId: string, dto: CreateSiteDto) {
+        if (dto.taskId) {
+            await assertWorkspaceFeature(workspaceId, 'PROJECTS_TASKS', userId);
+        }
         if (dto.taskId) {
             const task = await this.prisma.task.findUnique({
                 where: { id: dto.taskId },

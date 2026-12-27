@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { ObligationsController } from './obligations.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireCashbookMember } from '../../middlewares/authorize';
 import { CashbookPermission } from '../../core/types/permissions';
 import { validateMultiple } from '../../middlewares/validate';
@@ -12,6 +13,7 @@ const controller = container.resolve(ObligationsController);
 
 // All routes require authentication
 obligationsRouter.use(authenticate as any);
+obligationsRouter.use(requireFeature('OBLIGATIONS') as any);
 
 // Reports
 obligationsRouter.get('/reports/receivables',

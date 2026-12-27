@@ -1,4 +1,7 @@
 import { injectable, inject } from 'tsyringe';
+import { assertWorkspaceFeature } from '../../core/features/feature-access';
+import { createFeatureMemo } from '../../core/features/feature-resolver.service';
+import type { FeatureKeyId } from '../../core/features/feature-catalog';
 import {
     PrismaClient,
     InvoiceSettings,
@@ -31,7 +34,6 @@ import {
     SendInvoiceDto,
 } from './invoicing.dto';
 import { assertSameCurrency, normalizeCurrency } from '../../core/finance';
-import sharp from 'sharp';
 import { logger } from '../../utils/logger';
 import { StorageService } from '../files/storage.service';
 import { PostingService } from '../../core/ledger/posting.service';
@@ -44,7 +46,11 @@ import {
     invoiceArtworkUrl,
     normalizeInvoiceArtwork,
 } from './invoice-artwork';
-import { LOGO_FILE_PATTERN, LOGO_PREFIX, invoiceLogoUrl, logoObjectKey } from './invoice-logo';
+import { LOGO_FILE_PATTERN, LOGO_PREFIX, invoiceLogoUrl } from './invoice-logo';
+import {
+    WorkspaceBrandingService,
+    logoRemoval,
+} from '../workspace-branding/workspace-branding.service';
 import { assertStorageAvailable, lockWorkspaceStorage } from '../storage/storage-quota.service';
 
 // ─── Internal type for calculated line items ───────────────────────────────────
@@ -66,6 +72,18 @@ interface CalculatedItem {
     rentalPeriodCount?: number | null;
 }
 
+/** What moving the stock on these lines takes: Item rentals to hire it out, Inventory to sell it. */
+function stockFeaturesOf(
+    items: ReadonlyArray<{ inventoryItemId?: string | null; lineType?: string | null }>,
+): Set<FeatureKeyId> {
+    const needed = new Set<FeatureKeyId>();
+    for (const item of items) {
+        if (item.lineType === 'RENTAL') needed.add('INVENTORY.ITEM_RENTALS');
+        else if (item.inventoryItemId) needed.add('INVENTORY');
+    }
+    return needed;
+}
+
 @injectable()
 export class InvoicingService {
     constructor(
@@ -74,6 +92,7 @@ export class InvoicingService {
         private storage: StorageService,
         private postingService: PostingService,
         @inject('PrismaClient') private prisma: PrismaClient,
+        private branding: WorkspaceBrandingService,
     ) {}
 
     /**
@@ -171,6 +190,7 @@ export class InvoicingService {
                 dto.discountAmount,
                 invoiceCurrency,
             );
+        await this.assertLineItemFeatures(workspaceId, userId, items);
 
         if (totalAmount.lessThan(0)) {
             throw new AppError('Invoice total cannot be negative', 400, 'NEGATIVE_TOTAL');
@@ -338,6 +358,7 @@ export class InvoicingService {
                   nextCurrency,
               )
             : null;
+        if (calculated) await this.assertLineItemFeatures(workspaceId, userId, calculated.items);
         const discountAmount = new Decimal(dto.discountAmount ?? existing.discountAmount);
         const totalAmount =
             calculated?.totalAmount ??
@@ -438,6 +459,10 @@ export class InvoicingService {
         }
         assertCashbookWritable(cashbook);
         assertSameCurrency(cashbook.currency, invoice.currency, 'invoice vs cashbook on send');
+
+        // Sending is what takes stock off the shelf and starts a rental, so a
+        // draft written before those modules went off must not do it now.
+        await this.assertFeatures(workspaceId, userId, stockFeaturesOf(invoice.items));
 
         if (payment?.paymentAmount) {
             const payAmt = new Decimal(payment.paymentAmount);
@@ -1226,8 +1251,7 @@ export class InvoicingService {
                         400,
                         'LOGO_URL_NOT_ALLOWED',
                     );
-                data.logoKey = null;
-                data.logoSize = null;
+                Object.assign(data, logoRemoval());
                 orphanedLogoKey = current.logoKey;
             }
             const settings = await tx.invoiceSettings.update({ where: { workspaceId }, data });
@@ -1333,79 +1357,25 @@ export class InvoicingService {
         return settings.artworkKey;
     }
 
+    /**
+     * Upload or replace the workspace logo from invoice settings.
+     *
+     * The logo is workspace branding, not an invoicing record: this delegates to
+     * WorkspaceBrandingService — the same code /workspaces/:id/branding/logo
+     * runs — so normalisation, storage quota and old-file cleanup have exactly
+     * one implementation. Only the audit entry says it came from here.
+     */
     async uploadLogo(workspaceId: string, userId: string, file: Express.Multer.File) {
-        // 1. Process image via Sharp: Resize if huge, compress layout, convert explicitly to PNG
-        const processedBuffer = await sharp(file.buffer)
-            .resize({ width: 800, height: 800, fit: 'inside', withoutEnlargement: true })
-            .png({ quality: 85, compressionLevel: 9 })
-            .toBuffer();
-        const logoSize = processedBuffer.length;
-
-        // 2. Refuse before storing anything if it cannot fit. Replacing a logo
-        //    frees the old one, so only the difference has to.
-        const before = await this.prisma.invoiceSettings.findUnique({
-            where: { workspaceId },
-            select: { logoSize: true },
+        const settings = await this.branding.uploadLogo(workspaceId, userId, file, {
+            action: AuditAction.INVOICE_SETTINGS_UPDATED,
+            resource: 'invoice_settings',
         });
-        await assertStorageAvailable(this.prisma, workspaceId, logoSize, before?.logoSize ?? 0);
-
-        // 3. Store it, in the same object store as every other uploaded file.
-        const fileName = logoObjectKey(workspaceId);
-        await this.storage.uploadBuffer(fileName, processedBuffer, 'image/png');
-
-        // 4. Record it under the workspace's storage lock, re-checking the
-        //    allowance so two uploads racing each other cannot both squeeze in.
-        let result: { settings: InvoiceSettings; previousKey: string | null };
-        try {
-            result = await this.prisma.$transaction(async (tx) => {
-                await lockWorkspaceStorage(tx, workspaceId);
-                const current = await tx.invoiceSettings.findUnique({
-                    where: { workspaceId },
-                    select: { logoKey: true, logoSize: true },
-                });
-                await assertStorageAvailable(tx, workspaceId, logoSize, current?.logoSize ?? 0);
-
-                const settings = await tx.invoiceSettings.upsert({
-                    where: { workspaceId },
-                    create: { workspaceId, logoKey: fileName, logoSize },
-                    update: { logoKey: fileName, logoSize },
-                });
-                return { settings, previousKey: current?.logoKey ?? null };
-            });
-        } catch (error) {
-            await this.deleteLogoObject(fileName);
-            throw error;
-        }
-
-        // 5. The logo it replaced is referenced by nothing now. Without this,
-        //    every change left another file behind in the bucket.
-        if (result.previousKey && result.previousKey !== fileName) {
-            await this.deleteLogoObject(result.previousKey);
-        }
-
-        await this.prisma.auditLog.create({
-            data: {
-                userId,
-                workspaceId,
-                action: AuditAction.INVOICE_SETTINGS_UPDATED,
-                resource: 'invoice_settings',
-                resourceId: result.settings.id,
-            },
-        });
-
-        return this.withLogoUrl(result.settings);
+        return this.withLogoUrl(settings);
     }
 
     /** Best-effort: a failed delete leaves an orphaned file, never a failed save. */
     private async deleteLogoObject(key: string) {
-        try {
-            await this.storage.deleteObject(key);
-        } catch (error) {
-            logger.error('Could not delete a logo from storage', {
-                key,
-                error: error instanceof Error ? error.message : error,
-            });
-        }
+        await this.branding.deleteStoredObject(key);
     }
 
     // ═══════════════════════════════════════════════════════
@@ -1470,6 +1440,43 @@ export class InvoicingService {
     // ═══════════════════════════════════════════════════════
     // ─── Private Helpers ───────────────────────────────────
     // ═══════════════════════════════════════════════════════
+
+    /**
+     * Cross-feature line items (docs §2.3, §7.2), checked on the lines as
+     * resolved (a catalog product may bring its own inventory link):
+     * catalog products and taxes need Products & services, stock lines need
+     * Inventory and rental lines need Item Rentals. Invoicing itself works
+     * for free-text service lines with all of those off.
+     *
+     * Checked when lines are written. Sending checks the stock lines once more
+     * (see `sendInvoice`); voiding and paying never check anything, so
+     * historical invoices still close.
+     */
+    private async assertLineItemFeatures(
+        workspaceId: string,
+        userId: string,
+        items: ReadonlyArray<{
+            productServiceId?: string | null;
+            inventoryItemId?: string | null;
+            lineType?: string | null;
+            taxId?: string | null;
+        }>,
+    ): Promise<void> {
+        const needed = stockFeaturesOf(items);
+        if (items.some((item) => item.productServiceId || item.taxId)) needed.add('INVOICING.CATALOG');
+        await this.assertFeatures(workspaceId, userId, needed);
+    }
+
+    private async assertFeatures(
+        workspaceId: string,
+        userId: string,
+        needed: ReadonlySet<FeatureKeyId>,
+    ): Promise<void> {
+        const memo = createFeatureMemo();
+        for (const key of needed) {
+            await assertWorkspaceFeature(workspaceId, key, userId, { memo });
+        }
+    }
 
     /**
      * Calculate all invoice totals server-side using Decimal.js precision.

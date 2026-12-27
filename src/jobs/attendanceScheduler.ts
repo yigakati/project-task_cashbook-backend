@@ -21,6 +21,7 @@
  * works for tenants on different continents.
  */
 import { PrismaClient, WorkSessionStatus } from '@prisma/client';
+import { keepWhereFeatureEnabled } from '../core/features/feature-access';
 import { getPrismaClient } from '../config/database';
 import { clockFor } from '../core/time/workspace-clock';
 import { resolveSchedule } from '../core/time/schedule-resolver';
@@ -61,7 +62,8 @@ async function sendWrapUpReminders(): Promise<number> {
     const now = Date.now();
     let sent = 0;
 
-    for (const session of open) {
+    // Time & Attendance switched off: its sweeps leave that workspace alone.
+    for (const session of await keepWhereFeatureEnabled('TIME_ATTENDANCE', open, (x) => x.workspaceId, prisma)) {
         const lead = session.workspace.attendanceSettings?.wrapUpReminderMinutes ?? 30;
         if (lead <= 0) continue;
 
@@ -119,7 +121,7 @@ async function autoCloseForgottenSessions(): Promise<number> {
     });
 
     let closed = 0;
-    for (const session of stale) {
+    for (const session of await keepWhereFeatureEnabled('TIME_ATTENDANCE', stale, (x) => x.workspaceId, prisma)) {
         const creditedEnd = session.scheduledEndUtc
             ?? new Date(session.clockIn.getTime() + (session.scheduledMinutes ?? 480) * 60_000);
         const minutes = Math.max(
@@ -229,7 +231,7 @@ async function closeCompletedDays(): Promise<number> {
     const rollup = new AttendanceRollupService(prisma);
 
     let processed = 0;
-    for (const workspace of workspaces) {
+    for (const workspace of await keepWhereFeatureEnabled('TIME_ATTENDANCE', workspaces, (w) => w.id, prisma)) {
         try {
             const clock = await clockFor(prisma, workspace.id);
             const today = clock.businessDate(new Date());

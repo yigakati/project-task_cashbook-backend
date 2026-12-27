@@ -142,6 +142,22 @@ export class AttendanceController {
         } catch (e) { next(e); }
     }
 
+    async createLeaveType(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+        try {
+            const data = await this.leave.createType(req.params.workspaceId as string, req.body);
+            res.status(StatusCodes.CREATED).json({ success: true, message: 'Kind of leave added', data });
+        } catch (e) { next(e); }
+    }
+
+    async retireLeaveType(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+        try {
+            await this.leave.retireType(
+                req.params.leaveTypeId as string, req.params.workspaceId as string,
+            );
+            ok(res, 'Kind of leave removed', null);
+        } catch (e) { next(e); }
+    }
+
     async requestLeave(req: AuthenticatedRequest, res: Response, next: NextFunction) {
         try {
             const data = await this.leave.requestLeave(

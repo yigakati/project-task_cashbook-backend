@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { container } from 'tsyringe';
 import { ApiKeysController } from './api-keys.controller';
 import { authenticate } from '../../middlewares/authenticate';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { requireWorkspaceMember, requireBusinessWorkspace } from '../../middlewares/authorize';
 import { validate } from '../../middlewares/validate';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
@@ -11,6 +12,7 @@ const router = Router({ mergeParams: true });
 const ctrl = container.resolve(ApiKeysController);
 
 router.use(authenticate as any);
+router.use(requireFeature('DEVELOPER_API') as any);
 
 // All routes require MANAGE_API_KEYS permission.
 // Owner, Admin, General Manager, and Developer roles all hold this permission.

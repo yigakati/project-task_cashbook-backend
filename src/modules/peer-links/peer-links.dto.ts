@@ -81,10 +81,6 @@ export const peerLinkQuerySchema = z.object({
     status: z.enum(['PENDING', 'ACCEPTED', 'DECLINED', 'CANCELLED']).optional(),
 });
 
-export const userLookupQuerySchema = z.object({
-    email: z.string().email('A valid email is required'),
-});
-
 export const workspaceObligationsQuerySchema = z.object({
     page: z.coerce.number().min(1).default(1),
     limit: z.coerce.number().min(1).max(100).default(20),
@@ -101,4 +97,3 @@ export type DeclinePeerLinkDto = z.infer<typeof declinePeerLinkSchema>;
 export type CancelPeerLinkDto = z.infer<typeof cancelPeerLinkSchema>;
 export type SettlementDecisionDto = z.infer<typeof settlementDecisionSchema>;
 export type PeerLinkQueryDto = z.infer<typeof peerLinkQuerySchema>;
-export type UserLookupQueryDto = z.infer<typeof userLookupQuerySchema>;

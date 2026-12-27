@@ -19,7 +19,14 @@ import {
     WorkspacePermission,
     hasWorkspacePermission,
 } from '../core/types/workspace-permissions';
-import { ticketDeskCapabilities, isTicketingEnabled } from '../core/authz/ticketing-access';
+import { container } from 'tsyringe';
+import { ticketDeskCapabilities } from '../core/authz/ticketing-access';
+import {
+    FeatureResolverService,
+    requestFeatureMemo,
+} from '../core/features/feature-resolver.service';
+import { featureBlockedError } from '../core/features/feature-access';
+import { requestFeatureActor } from './requireFeature';
 import { logger } from '../utils/logger';
 
 const prisma = getPrismaClient();
@@ -226,15 +233,19 @@ export function requireBusinessWorkspace() {
 /**
  * Ticketing routes, which are gated on two things the other guards do not check.
  *
- * First the module must exist for this organisation at all — a superadmin
- * unlocks it per org. A workspace without the feature gets a 404 rather than a
- * 403, deliberately: an org that was never granted ticketing should not be able
- * to discover that other orgs have it.
+ * First the module must be active for this caller in this workspace, decided
+ * by FeatureResolverService like every other feature: self-serve on Business
+ * workspaces, subject to the platform lifecycle, a per-workspace FORCE_DISABLE
+ * and a superadmin's explicit opt-in preview. A blocked feature answers 403
+ * FEATURE_DISABLED, or 404 where a regular user must not learn it exists.
  *
  * Second, authority comes from `ticketDeskCapabilities(role, staffTag)` rather
  * than from the role matrix alone, because a ticket attendant is a plain MEMBER
  * carrying the TICKETING staff tag. See core/authz/ticketing-access.ts for why
  * that lives outside the matrix.
+ *
+ * Membership is checked before the feature, so nobody outside the workspace
+ * learns whether it runs a ticket desk.
  *
  * Row-level authority — may you void THIS sale, on THIS day — stays in the
  * service, following the same split the tasks module documents: routes gate the
@@ -261,17 +272,6 @@ export function requireTicketing(
                 throw new NotFoundError('Workspace');
             }
 
-            const enabled = await isTicketingEnabled(prisma, workspaceId);
-            // Hidden as a 404 everywhere except where the caller is asking
-            // precisely "is it on here?" — the /access route. Membership is
-            // still checked below either way, so that answer is never given
-            // about a workspace the caller does not belong to.
-            if (!enabled && !options.reportDisabled) {
-                throw new NotFoundError('Ticketing');
-            }
-
-            // A personal workspace has no staff to tag and no gate to run, but
-            // the owner is still the owner if somebody unlocked the feature.
             let userRole: WorkspaceRole;
             let staffTag: StaffTag | null = null;
 
@@ -293,6 +293,18 @@ export function requireTicketing(
 
                 userRole = membership.role as WorkspaceRole;
                 staffTag = (membership.staffTag as StaffTag | null) ?? null;
+            }
+
+            const actor = await requestFeatureActor(req);
+            const features = await container
+                .resolve(FeatureResolverService)
+                .resolveWorkspaceFeatures(workspaceId, actor, undefined, requestFeatureMemo(req));
+            const enabled = features.TICKETING.enabled;
+
+            // Blocked everywhere except where the caller is asking precisely
+            // "is it on here?" — the /access route, which answers with data.
+            if (!enabled && !options.reportDisabled) {
+                throw featureBlockedError(features, 'TICKETING', actor);
             }
 
             // No module, no desk: nothing to hold capabilities at.

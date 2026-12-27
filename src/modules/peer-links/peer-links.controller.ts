@@ -142,19 +142,6 @@ export class PeerLinksController {
         }
     }
 
-    async lookupUser(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
-        try {
-            const result = await this.peerLinksService.lookupUserByEmail((req.query as any).email);
-            res.status(StatusCodes.OK).json({
-                success: true,
-                message: 'User found',
-                data: result,
-            });
-        } catch (error) {
-            next(error);
-        }
-    }
-
     async getWorkspaceObligations(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
             const { workspaceId } = req.params;

@@ -7,6 +7,7 @@ import {
     requireApiKeyScope,
     requireApiKeyBookAccess,
 } from '../../middlewares/authenticateApiKey';
+import { requireFeature } from '../../middlewares/requireFeature';
 import { integrateEntrySchema, integrateBatchSchema } from './integration.dto';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
@@ -39,6 +40,12 @@ const integrationLimiter = rateLimit({
 
 // All integration routes require a valid API key
 router.use(authenticateApiKey() as any);
+// The key's own workspace must still have the Developer API switched on.
+router.use(
+    requireFeature('DEVELOPER_API', {
+        workspaceFrom: (req) => (req as { apiKey?: { workspaceId: string } }).apiKey?.workspaceId ?? null,
+    }) as any,
+);
 router.use(integrationLimiter);
 
 // ─── Entry Submission ──────────────────────────────────
