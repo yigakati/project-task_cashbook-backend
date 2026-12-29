@@ -30,6 +30,13 @@ export class MembersService {
     }
 
     async getPendingInvites(workspaceId: string) {
+        const workspace = await this.prisma.workspace.findUnique({
+            where: { id: workspaceId },
+            select: { type: true },
+        });
+        if (!workspace || workspace.type === 'PERSONAL') {
+            return [];
+        }
         return this.invitesService.getWorkspacePendingInvites(workspaceId);
     }
 
@@ -174,9 +181,11 @@ export class MembersService {
             ? `${inviter.firstName} ${inviter.lastName}`
             : 'A team member';
 
+        const normalizedEmail = dto.email.trim().toLowerCase();
+
         // Find user by email
-        const targetUser = await this.prisma.user.findUnique({
-            where: { email: dto.email },
+        const targetUser = await this.prisma.user.findFirst({
+            where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
         });
 
         if (targetUser) {
@@ -192,7 +201,7 @@ export class MembersService {
         }
 
         const invite = await this.invitesService.createPendingInvite({
-            email: dto.email,
+            email: normalizedEmail,
             workspaceId,
             role: dto.role as any,
             invitedById: invitedByUserId,
@@ -205,40 +214,50 @@ export class MembersService {
                 action: AuditAction.MEMBER_INVITED,
                 resource: 'pending_invite',
                 resourceId: invite.id,
-                details: { invitedEmail: dto.email, role: dto.role, pending: true } as any,
+                details: { invitedEmail: normalizedEmail, role: dto.role, pending: true } as any,
             },
         });
 
         if (targetUser) {
             // Send "you have a new invite" email
             sendEmail({
-                to: dto.email,
+                to: normalizedEmail,
                 subject: `You've been invited to ${workspace.name} on ${config.APP_NAME}`,
                 html: workspaceInviteEmailTemplate(
                     targetUser.firstName,
                     workspace.name,
                     inviterName,
                     dto.role,
+                    invite.expiresAt,
                 ),
-            }).catch((err) => logger.error('Failed to send workspace invite email', { email: dto.email, err }));
+            }).catch((err) => logger.error('Failed to send workspace invite email', { email: normalizedEmail, err }));
         } else {
             // Send "sign up to join" email
             sendEmail({
-                to: dto.email,
+                to: normalizedEmail,
                 subject: `${inviterName} invited you to join ${workspace.name} on ${config.APP_NAME}`,
                 html: workspaceInviteSignupEmailTemplate(
-                    dto.email,
+                    normalizedEmail,
                     workspace.name,
                     inviterName,
                     dto.role,
+                    invite.expiresAt,
                 ),
-            }).catch((err) => logger.error('Failed to send workspace invite signup email', { email: dto.email, err }));
+            }).catch((err) => logger.error('Failed to send workspace invite signup email', { email: normalizedEmail, err }));
         }
 
         return { invite, status: 'pending' as const };
     }
 
     async getImportableMembers(targetWorkspaceId: string, currentUserId: string) {
+        const targetWorkspace = await this.prisma.workspace.findUnique({
+            where: { id: targetWorkspaceId },
+            select: { type: true },
+        });
+        if (!targetWorkspace || targetWorkspace.type === 'PERSONAL') {
+            return [];
+        }
+
         // 1. Get all members in the current workspace to filter them out
         const targetMembers = await this.prisma.workspaceMember.findMany({
             where: { workspaceId: targetWorkspaceId },
@@ -309,6 +328,21 @@ export class MembersService {
     async importMembers(targetWorkspaceId: string, importingUserId: string, dto: ImportMembersDto) {
         if (targetWorkspaceId === dto.sourceWorkspaceId) {
             throw new AppError('Source and target workspaces must be different', 400, 'INVALID_OPERATION');
+        }
+
+        const targetWorkspace = await this.prisma.workspace.findUnique({
+            where: { id: targetWorkspaceId },
+            select: { type: true },
+        });
+        if (!targetWorkspace) {
+            throw new NotFoundError('Workspace');
+        }
+        if (targetWorkspace.type === 'PERSONAL') {
+            throw new AppError(
+                'Cannot import members into a personal workspace. Only business workspaces support team members.',
+                400,
+                'INVALID_OPERATION',
+            );
         }
 
         const sourceMembership = await this.prisma.workspaceMember.findUnique({

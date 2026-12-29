@@ -27,7 +27,7 @@ const staffTag = z.enum([
 ]);
 
 export const inviteMemberSchema = z.object({
-    email: z.string().email('Invalid email address'),
+    email: z.string().trim().email('Invalid email address').transform((v) => v.toLowerCase()),
     role: assignableRole.default('MEMBER'),
     // Book-level grants for a SUB_ACCOUNTANT are made separately, through
     // POST /cashbooks/:cashbookId/members, once the invite is accepted. They

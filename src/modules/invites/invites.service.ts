@@ -5,6 +5,9 @@ import { logger } from '../../utils/logger';
 import { NotFoundError, AppError } from '../../core/errors/AppError';
 import { AuditAction } from '../../core/types';
 
+export const WORKSPACE_INVITE_EXPIRY_DAYS = 7;
+export const WORKSPACE_INVITE_EXPIRY_MS = WORKSPACE_INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
+
 export interface PendingInviteData {
     email: string;
     workspaceId: string;
@@ -28,27 +31,39 @@ export class InvitesService {
      * Create a pending invite for an unregistered email.
      */
     async createPendingInvite(data: PendingInviteData) {
-        // Avoid duplicate invites (unique constraint on [workspaceId, email])
-        const existing = await this.prisma.pendingInvite.findUnique({
+        const normalizedEmail = data.email.trim().toLowerCase();
+        // Avoid duplicate invites (including legacy mixed-case rows)
+        const existing = await this.prisma.pendingInvite.findFirst({
             where: {
-                workspaceId_email: {
-                    workspaceId: data.workspaceId,
-                    email: data.email,
-                },
+                workspaceId: data.workspaceId,
+                email: { equals: normalizedEmail, mode: 'insensitive' },
             },
         });
 
+        const expiresAt = new Date(Date.now() + WORKSPACE_INVITE_EXPIRY_MS);
+
         if (existing) {
-            logger.info('Pending invite already exists', { email: data.email, workspaceId: data.workspaceId });
+            if (existing.expiresAt < new Date()) {
+                return this.prisma.pendingInvite.update({
+                    where: { id: existing.id },
+                    data: {
+                        email: normalizedEmail,
+                        role: data.role ?? WorkspaceRole.MEMBER,
+                        invitedById: data.invitedById,
+                        token: crypto.randomBytes(32).toString('hex'),
+                        expiresAt,
+                    },
+                });
+            }
+            logger.info('Pending invite already exists', { email: normalizedEmail, workspaceId: data.workspaceId });
             return existing;
         }
 
         const token = crypto.randomBytes(32).toString('hex');
-        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
         return this.prisma.pendingInvite.create({
             data: {
-                email: data.email,
+                email: normalizedEmail,
                 workspaceId: data.workspaceId,
                 role: data.role ?? WorkspaceRole.MEMBER,
                 invitedById: data.invitedById,
@@ -64,10 +79,16 @@ export class InvitesService {
     async acceptInvite(inviteId: string, userId: string, email: string) {
         const invite = await this.prisma.pendingInvite.findUnique({
             where: { id: inviteId },
+            include: { workspace: { select: { id: true, isActive: true, type: true } } },
         });
 
-        if (!invite || invite.email !== email) {
+        if (!invite || invite.email.toLowerCase() !== email.trim().toLowerCase()) {
             throw new NotFoundError('Invitation');
+        }
+
+        if (!invite.workspace.isActive || invite.workspace.type === 'PERSONAL') {
+            await this.prisma.pendingInvite.delete({ where: { id: invite.id } });
+            throw new AppError('This workspace is no longer accepting invitations', 400, 'INVALID_OPERATION');
         }
 
         if (invite.expiresAt < new Date()) {
@@ -124,11 +145,12 @@ export class InvitesService {
      * Explicitly decline an invitation.
      */
     async declineInvite(inviteId: string, email: string) {
+        const normalizedEmail = email.trim().toLowerCase();
         const invite = await this.prisma.pendingInvite.findUnique({
             where: { id: inviteId },
         });
 
-        if (!invite || invite.email !== email) {
+        if (!invite || invite.email.toLowerCase() !== normalizedEmail) {
             throw new NotFoundError('Invitation');
         }
 
@@ -144,12 +166,12 @@ export class InvitesService {
                     action: 'INVITE_DECLINED',
                     resource: 'pending_invite',
                     resourceId: invite.id,
-                    details: { declinedByEmail: email } as any,
+                    details: { declinedByEmail: normalizedEmail } as any,
                 },
             });
         });
 
-        logger.info(`Email ${email} declined invite ${inviteId}`);
+        logger.info(`Email ${normalizedEmail} declined invite ${inviteId}`);
         return { success: true };
     }
 
@@ -159,8 +181,9 @@ export class InvitesService {
     async getPendingInvites(email: string) {
         return this.prisma.pendingInvite.findMany({
             where: {
-                email,
+                email: { equals: email.trim(), mode: 'insensitive' },
                 expiresAt: { gte: new Date() },
+                workspace: { isActive: true, type: 'BUSINESS' },
             },
             include: {
                 workspace: { select: { id: true, name: true } },

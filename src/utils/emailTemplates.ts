@@ -38,16 +38,32 @@ export function passwordResetEmailTemplate(firstName: string, otp: string): stri
     </div>`;
 }
 
+function formatInviteExpiryDate(expiresAt?: Date): string | null {
+    if (!expiresAt || Number.isNaN(expiresAt.getTime())) return null;
+    return new Intl.DateTimeFormat('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'UTC',
+    }).format(expiresAt);
+}
+
 /**
  * Invitation email for users who already have an account.
- * Tells them they've been added and should log in.
+ * Tells them they've been invited and links straight to their invitations view.
  */
 export function workspaceInviteEmailTemplate(
     recipientName: string,
     workspaceName: string,
     inviterName: string,
     role: string,
+    expiresAt?: Date,
 ): string {
+    const expiryDate = formatInviteExpiryDate(expiresAt);
+    const expiryText = expiryDate
+        ? `This invitation expires in <strong>7 days</strong> (on <strong>${expiryDate}</strong>).`
+        : 'This invitation expires in <strong>7 days</strong>.';
+
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
         <h2 style="color: #111827; margin-bottom: 8px;">You've been invited to a workspace</h2>
@@ -57,10 +73,10 @@ export function workspaceInviteEmailTemplate(
             as a <strong>${role}</strong>.
         </p>
         <div style="text-align: center; margin: 28px 0;">
-            <a href="${config.CORS_ORIGINS}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Log in to review your invitations</a>
+            <a href="${config.APP_URL.replace(/\/$/, '')}/team?tab=received" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Log in to review your invitations</a>
         </div>
-        <p style="color: #9ca3af; font-size: 13px;">
-            You can accept or decline this invitation from your pending invitations dashboard.
+        <p style="color: #9ca3af; font-size: 13px; line-height: 1.5;">
+            You can accept or decline this invitation from <strong>Team &amp; Invites</strong> in your workspace. ${expiryText}
         </p>
     </div>`;
 }
@@ -74,7 +90,13 @@ export function workspaceInviteSignupEmailTemplate(
     workspaceName: string,
     inviterName: string,
     role: string,
+    expiresAt?: Date,
 ): string {
+    const expiryDate = formatInviteExpiryDate(expiresAt);
+    const expiryText = expiryDate
+        ? `This invitation expires in <strong>7 days</strong> (on <strong>${expiryDate}</strong>).`
+        : 'This invitation expires in <strong>7 days</strong>.';
+
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
         <h2 style="color: #111827; margin-bottom: 8px;">You've been invited to join ${config.APP_NAME}</h2>
@@ -84,10 +106,10 @@ export function workspaceInviteSignupEmailTemplate(
             as a <strong>${role}</strong>.
         </p>
         <div style="text-align: center; margin: 28px 0;">
-            <a href="${config.CORS_ORIGINS}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Sign up to join</a>
+            <a href="${config.APP_URL.replace(/\/$/, '')}/signup" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Sign up to join</a>
         </div>
-        <p style="color: #9ca3af; font-size: 13px;">
-            Create your account using <strong>${email}</strong> and you'll automatically be added to the workspace. This invitation expires in <strong>7 days</strong>.
+        <p style="color: #9ca3af; font-size: 13px; line-height: 1.5;">
+            Create your account using <strong>${email}</strong> to review and accept this invitation from <strong>Team &amp; Invites</strong>. ${expiryText}
         </p>
     </div>`;
 }
