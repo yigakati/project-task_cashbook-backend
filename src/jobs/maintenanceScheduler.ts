@@ -5,6 +5,7 @@
  * deadlineScheduler: these tasks are cheap, idempotent, and harmless to run on
  * every replica.
  */
+import { getPrismaClient } from '../config/database';
 import { sweepIdempotencyRecords } from '../middlewares/idempotency';
 import { logger } from '../utils/logger';
 
@@ -18,6 +19,19 @@ async function runSweep(): Promise<void> {
         }
     } catch (error) {
         logger.error('[Maintenance] Idempotency sweep failed', {
+            error: (error as Error).message,
+        });
+    }
+
+    try {
+        const { count } = await getPrismaClient().pendingInvite.deleteMany({
+            where: { expiresAt: { lt: new Date() } },
+        });
+        if (count > 0) {
+            logger.info('[Maintenance] Swept expired workspace invitations', { removed: count });
+        }
+    } catch (error) {
+        logger.error('[Maintenance] Expired workspace invite sweep failed', {
             error: (error as Error).message,
         });
     }
