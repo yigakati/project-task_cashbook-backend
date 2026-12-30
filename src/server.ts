@@ -13,6 +13,7 @@ import { startMaintenanceScheduler } from './jobs/maintenanceScheduler';
 import { startAttendanceScheduler } from './jobs/attendanceScheduler';
 import { startAccountDeletionScheduler } from './jobs/accountDeletionScheduler';
 import { startTargetsScheduler } from './jobs/targetsScheduler';
+import { startGoalsScheduler } from './jobs/goalsScheduler';
 import { verifyEmailTransport } from './config/email';
 import { PlatformService } from './modules/platform/platform.service';
 import { ReviewAccountService } from './modules/platform/review-account.service';
@@ -120,6 +121,7 @@ async function bootstrap() {
         let accountDeletionInterval: NodeJS.Timeout | null = null;
         let housingInterval: NodeJS.Timeout | null = null;
         let targetsInterval: NodeJS.Timeout | null = null;
+        let goalsInterval: NodeJS.Timeout | null = null;
         try {
             workers = startWorkers();
             // One clear line at boot beats discovering the problem from a user
@@ -131,6 +133,7 @@ async function bootstrap() {
             attendanceInterval = startAttendanceScheduler();
             accountDeletionInterval = startAccountDeletionScheduler();
             targetsInterval = startTargetsScheduler();
+            goalsInterval = startGoalsScheduler();
         } catch (workerError) {
             logger.warn('⚠️  Failed to start workers, background jobs will not process', { error: workerError });
         }
@@ -180,6 +183,7 @@ async function bootstrap() {
                 if (accountDeletionInterval) clearInterval(accountDeletionInterval);
                 if (housingInterval) clearInterval(housingInterval);
                 if (targetsInterval) clearInterval(targetsInterval);
+                if (goalsInterval) clearInterval(goalsInterval);
                 if (workers) {
                     try {
                         await stopWorkers(workers);
