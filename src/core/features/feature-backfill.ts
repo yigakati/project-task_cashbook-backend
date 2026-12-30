@@ -38,6 +38,7 @@ export const FEATURE_DATA_PRESENCE: Partial<Record<FeatureKeyId, Prisma.Sql>> = 
         SELECT initiator_workspace_id AS workspace_id FROM peer_links
         UNION SELECT counterparty_workspace_id FROM peer_links WHERE counterparty_workspace_id IS NOT NULL`,
     TARGETS: Prisma.sql`SELECT DISTINCT workspace_id FROM targets`,
+    GOALS: Prisma.sql`SELECT DISTINCT workspace_id FROM goals`,
     INVOICING: Prisma.sql`SELECT DISTINCT workspace_id FROM invoices`,
     'INVOICING.CATALOG': Prisma.sql`
         SELECT workspace_id FROM products_services

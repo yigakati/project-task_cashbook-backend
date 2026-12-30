@@ -58,7 +58,7 @@ const PAIRS = FEATURE_CATALOG.flatMap((d) =>
     d.requires.filter((r) => r !== 'CASHBOOKS').map((needs) => [d.key, needs] as const),
 );
 /** Included by default, so only InChange can take it away. */
-const LOCKED: FeatureKeyId[] = ['OBLIGATIONS', 'TARGETS'];
+const LOCKED: FeatureKeyId[] = ['OBLIGATIONS', 'TARGETS', 'GOALS'];
 
 /** Something that writes, for every feature that needs another. */
 const WRITES: Partial<Record<FeatureKeyId, (b: Business) => Promise<import('supertest').Response>>> = {

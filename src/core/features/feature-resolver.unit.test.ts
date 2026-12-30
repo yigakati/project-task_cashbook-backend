@@ -576,8 +576,8 @@ describe('default = locked ON', () => {
     it('locks the published top-level defaults on, whatever is saved, for both types', () => {
         for (const type of ['PERSONAL', 'BUSINESS'] as const) {
             for (const actor of [REGULAR, SUPER]) {
-                const out = resolve({ type, actor, rows: { OBLIGATIONS: { enabled: false }, TARGETS: { enabled: false } } });
-                for (const key of ['OBLIGATIONS', 'TARGETS'] as const) {
+                const out = resolve({ type, actor, rows: { OBLIGATIONS: { enabled: false }, TARGETS: { enabled: false }, GOALS: { enabled: false } } });
+                for (const key of ['OBLIGATIONS', 'TARGETS', 'GOALS'] as const) {
                     expect(out[key]).toMatchObject({
                         enabled: true,
                         canToggle: false,

@@ -85,7 +85,7 @@ const invoiceRow = (id: string) => testPrisma.invoice.findUniqueOrThrow({ where:
 describe('Cashbooks & wallets', () => {
     it('take money in and out, and put it right, with everything else off', async () => {
         const b = await business();
-        await without(b, 'OBLIGATIONS', 'TARGETS', 'CASHBOOKS.SHARED_ENTRIES', 'CASHBOOKS.RECEIPTS');
+        await without(b, 'OBLIGATIONS', 'TARGETS', 'GOALS', 'CASHBOOKS.SHARED_ENTRIES', 'CASHBOOKS.RECEIPTS');
         const on = Object.values(await resolved(b)).filter((f) => f.enabled).map((f) => f.key);
         expect(on).toEqual(['CASHBOOKS']);
 

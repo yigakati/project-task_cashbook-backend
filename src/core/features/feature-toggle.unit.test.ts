@@ -265,7 +265,7 @@ describe('turning a parent off keeps its sub-features as they were', () => {
 });
 
 describe('default = locked ON', () => {
-    it.each(['OBLIGATIONS', 'TARGETS'] as const)('%s is included and cannot be switched off', (key) => {
+    it.each(['OBLIGATIONS', 'TARGETS', 'GOALS'] as const)('%s is included and cannot be switched off', (key) => {
         for (const type of ['PERSONAL', 'BUSINESS'] as const) {
             // Saved OFF (an older workspace) still resolves ON.
             const c = ctx({ [key]: { enabled: false } }, {}, false, type);
