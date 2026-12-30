@@ -54,10 +54,10 @@ The following capabilities form the structural spine of InChange and cannot be t
 
 ### 2.2 Toggleable Top-Level Modules & Their Sub-Features
 
-All 13 top-level toggleable modules use `activationMode: 'SELF_SERVE'` (including `TICKETING`, which transitions from admin-grant-only to self-serve for Business workspaces, OFF by default).
+All 14 top-level toggleable modules use `activationMode: 'SELF_SERVE'` (including `TICKETING`, which transitions from admin-grant-only to self-serve for Business workspaces, OFF by default).
 
 **Since Phase 7** (see §2.5):
-- **Three kinds of feature.** `CASHBOOKS` is core. `OBLIGATIONS` and `TARGETS` are **included by default and locked ON** for both workspace types. Every other top-level module is **selectable** and OFF by default, including `INVOICING` and `ACCOUNTING` for business workspaces.
+- **Three kinds of feature.** `CASHBOOKS` is core. `OBLIGATIONS`, `TARGETS` and `GOALS` are **included by default and locked ON** for both workspace types. Every other top-level module is **selectable** and OFF by default, including `INVOICING` and `ACCOUNTING` for business workspaces.
 - **Two promoted modules.** `INVENTORY.ITEM_RENTALS` and `PROJECTS_TASKS.EXPENSE_CLAIMS` are now **top-level modules** (`parentKey: null`). They keep their keys and their hard `requires`.
 - **Seven internal sub-features.** The rows marked *(InChange-managed)* are internal sub-features. They are ON by default wherever eligible, follow their parent, and only InChange platform administration can switch them; a workspace never can.
 
@@ -66,21 +66,22 @@ All 13 top-level toggleable modules use `activationMode: 'SELF_SERVE'` (includin
 | 1 | **`OBLIGATIONS`** | `null` | Personal & Business | **ON** *(locked)* | **ON** *(locked)* | Core | `PUBLISHED` | None |
 | 1a | `OBLIGATIONS.PEER_LINKS` *(InChange-managed)* | `OBLIGATIONS` | Personal & Business | **ON** | **ON** | `OBLIGATIONS` | `PUBLISHED` | None |
 | 2 | **`TARGETS`** | `null` | Personal & Business | **ON** *(locked)* | **ON** *(locked)* | Core | `PUBLISHED` | None |
-| 3 | **`INVOICING`** | `null` | Personal & Business | **OFF** | **OFF** *(selectable; was ON before 0044)* | **`OBLIGATIONS`** | `PUBLISHED` | **Invoice Branding & Defaults** (Logo, Template, Accent, Terms/Footer) |
+| 3 | **`GOALS`** | `null` | Personal & Business | **ON** *(locked)* | **ON** *(locked)* | Core | `PUBLISHED` | None |
+| 4 | **`INVOICING`** | `null` | Personal & Business | **OFF** | **OFF** *(selectable; was ON before 0044)* | **`OBLIGATIONS`** | `PUBLISHED` | **Invoice Branding & Defaults** (Logo, Template, Accent, Terms/Footer) |
 | 3a | `INVOICING.CATALOG` *(InChange-managed)* | `INVOICING` | Personal & Business | **ON** *(with parent)* | **ON** *(with parent)* | `INVOICING` | `PUBLISHED` | None (comes with Invoicing) |
-| 4 | **`ACCOUNTING`** | `null` | Personal & Business | **OFF** | **OFF** *(selectable; was ON before 0044)* | Core | `PUBLISHED` | None (COA auto-seeded) |
-| 5 | **`INVENTORY`** | `null` | Personal & Business *(Admin-configurable)* | **OFF** | **OFF** | Core | `PUBLISHED` | None (set up from Inventory after creation; `Item rentals` is its own module) |
+| 5 | **`ACCOUNTING`** | `null` | Personal & Business | **OFF** | **OFF** *(selectable; was ON before 0044)* | Core | `PUBLISHED` | None (COA auto-seeded) |
+| 6 | **`INVENTORY`** | `null` | Personal & Business *(Admin-configurable)* | **OFF** | **OFF** | Core | `PUBLISHED` | None (set up from Inventory after creation; `Item rentals` is its own module) |
 | 5a | `INVENTORY.STOCK_TRANSFERS` *(InChange-managed)* | `INVENTORY` | Personal & Business | **ON** *(with parent)* | **ON** *(with parent)* | `INVENTORY` | `PUBLISHED` | None |
 | 5b | **`INVENTORY.ITEM_RENTALS`** *(top-level since Phase 7)* | `null` | Personal & Business | **OFF** | **OFF** | **`INVENTORY`** | `PUBLISHED` | None (own module card) |
-| 6 | **`HOUSING`** | `null` | Personal & Business *(individual landlords use personal)* | **OFF** | **OFF** | Core *(requires Phase 0 permission split)* | `PUBLISHED` | None (properties are added from Housing) |
-| 7 | **`PROJECTS_TASKS`** | `null` | Personal & Business | **OFF** | **OFF** | Core | `PUBLISHED` | None (`Expense claims` is its own module) |
+| 7 | **`HOUSING`** | `null` | Personal & Business *(individual landlords use personal)* | **OFF** | **OFF** | Core *(requires Phase 0 permission split)* | `PUBLISHED` | None (properties are added from Housing) |
+| 8 | **`PROJECTS_TASKS`** | `null` | Personal & Business | **OFF** | **OFF** | Core | `PUBLISHED` | None (`Expense claims` is its own module) |
 | 7a | **`PROJECTS_TASKS.EXPENSE_CLAIMS`** *(top-level since Phase 7)* | `null` | **Business Only** | N/A | **OFF** | **`PROJECTS_TASKS`, `OBLIGATIONS`** | `PUBLISHED` | None (own module card) |
-| 8 | **`TIME_ATTENDANCE`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | **Attendance Basics** (Workday hours, Timezone, Geofence toggle) |
+| 9 | **`TIME_ATTENDANCE`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | **Attendance Basics** (Workday hours, Timezone, Geofence toggle) |
 | 8a | `TIME_ATTENDANCE.LEAVE_OVERTIME` *(InChange-managed)* | `TIME_ATTENDANCE` | **Business Only** | N/A | **ON** *(with parent)* | `TIME_ATTENDANCE` | `PUBLISHED` | None |
-| 9 | **`TICKETING`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | **Gate Desk Provision** (optional 1-click Gate Cashbook + Revenue Category) |
+| 10 | **`TICKETING`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | **Gate Desk Provision** (optional 1-click Gate Cashbook + Revenue Category) |
 | 9a | `TICKETING.MEMBERSHIPS` *(InChange-managed)* | `TICKETING` | **Business Only** | N/A | **ON** *(with parent)* | `TICKETING` | `PUBLISHED` | None |
-| 10 | **`WORKFORCE_HR`** | `null` | **Business Only** | N/A | **OFF** | Core | **`HIDDEN`** *(until backend module merges)* | Optional Issuer Details & Retention basics |
-| 11 | **`DEVELOPER_API`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | None (configured in Developer Portal) |
+| 11 | **`WORKFORCE_HR`** | `null` | **Business Only** | N/A | **OFF** | Core | **`HIDDEN`** *(until backend module merges)* | Optional Issuer Details & Retention basics |
+| 12 | **`DEVELOPER_API`** | `null` | **Business Only** | N/A | **OFF** | Core | `PUBLISHED` | None (configured in Developer Portal) |
 
 *(Special program feature: `REFERRALS` remains Personal-only and Platform-appointed via `ReferralAgent`, unchanged.)*
 
@@ -141,7 +142,7 @@ These 5 surfaces belong to a **user as a recipient across workspaces**, never ti
 How it behaves:
 - It resolves `enabled: true, canToggle: false, defaultLocked: true` whatever the workspace saved.
 - The plan gate still applies first (`PLAN_REQUIRED`), and a per-workspace `FORCE_DISABLE` still wins (`ADMIN_FORCE_DISABLED`).
-- Today this covers `OBLIGATIONS` and `TARGETS` for both types.
+- Today this covers `OBLIGATIONS`, `TARGETS` and `GOALS` for both types.
 - The lock is a **live rule, not a written row**:
   - flipping a platform default ON in `/platform` locks the module on in every workspace of that type at once;
   - flipping it OFF unlocks it, and each workspace's own saved toggle applies again.
@@ -405,9 +406,9 @@ Given `(workspace, platformFeature, workspaceConfig, ownerPlan, actor)`:
 
 6. **Background Scheduler Evaluation (`actor = SYSTEM`):**
    - Schedulers evaluate with `isSuperAdmin = false`.
-   - Therefore, any `ROLLED_BACK`, `HIDDEN`, `COMING_SOON`, or workspace-disabled feature is skipped automatically by background jobs (`attendanceScheduler`, `housingScheduler`, `targetsScheduler`, `deadlineScheduler`), preventing runaway batch work during incidents while still allowing interactive Superadmin testing via HTTP APIs!
+   - Therefore, any `ROLLED_BACK`, `HIDDEN`, `COMING_SOON`, or workspace-disabled feature is skipped automatically by background jobs (`attendanceScheduler`, `housingScheduler`, `targetsScheduler`, `goalsScheduler`, `deadlineScheduler`), preventing runaway batch work during incidents while still allowing interactive Superadmin testing via HTTP APIs!
    - `enabledWorkspaceIds(key, ids)` reads the rows for `key` **and its whole dependency chain** (parents and hard dependencies), so a job is also skipped through Layer 3/3b.
-     - Today's jobs gate on `TIME_ATTENDANCE`, `HOUSING`, `PROJECTS_TASKS` and `TARGETS`, none of which has requirements. A job added later for a feature that does (e.g. `INVOICING`) is skipped automatically whenever what it needs (`OBLIGATIONS`) is off or rolled back.
+     - Today's jobs gate on `TIME_ATTENDANCE`, `HOUSING`, `PROJECTS_TASKS`, `TARGETS` and `GOALS`, none of which has requirements. A job added later for a feature that does (e.g. `INVOICING`) is skipped automatically whenever what it needs (`OBLIGATIONS`) is off or rolled back.
    - Person-scoped portals (§2.4) apply the same chain to global withdrawals. Borrowed item rentals close when `INVENTORY` is rolled back, even though `INVENTORY.ITEM_RENTALS` is no longer its child.
 
 ### 4.3 Multi-Member Workspace Safety for Superadmin Testing
@@ -518,7 +519,7 @@ Suppose a Superadmin enables an unpublished (`HIDDEN` or `ROLLED_BACK`) feature 
     ```
   - `name` is normalized (trimmed, whitespace collapsed) and must be unused among the caller's active business workspaces (`409 DUPLICATE_WORKSPACE_NAME`, §2.5). `PATCH /workspaces/:id` applies the same rule to a rename, scoped to the workspace's owner.
   - `selectedFeatures` lists **top-level modules** (Phase 7):
-    - Default-locked modules (`OBLIGATIONS`, `TARGETS`) are always included, whether named or not.
+    - Default-locked modules (`OBLIGATIONS`, `TARGETS`, `GOALS`) are always included, whether named or not.
     - Every eligible sub-feature is saved from its platform default (ON) whether its parent was selected or not. Under an unselected parent it rests dormant until the parent is turned on.
     - Sub-features named by older clients are accepted and ignored.
     - The catalog returns `defaultLocked` and `subFeature` per item; a sub-feature is never `selectable`.
@@ -571,7 +572,7 @@ Protected by `authenticate` + `requireSuperAdmin()`:
 
 ### 6.1 Personal Account Flow
 1. On signup (`AuthService.register` / OAuth), Personal workspace seeds `WorkspaceFeature` rows from `PlatformFeature` where `allowPersonal === true`:
-   - ON by default: `CASHBOOKS` (Core), `CASHBOOKS.SHARED_ENTRIES`, `CASHBOOKS.RECEIPTS`, `OBLIGATIONS` *(locked)*, `OBLIGATIONS.PEER_LINKS`, `TARGETS` *(locked)*.
+   - ON by default: `CASHBOOKS` (Core), `CASHBOOKS.SHARED_ENTRIES`, `CASHBOOKS.RECEIPTS`, `OBLIGATIONS` *(locked)*, `OBLIGATIONS.PEER_LINKS`, `TARGETS` *(locked)*, `GOALS` *(locked)*.
    - OFF by default (opt-in): `INVOICING`, `ACCOUNTING`, `INVENTORY`, `INVENTORY.ITEM_RENTALS`, `HOUSING` and `PROJECTS_TASKS`, wherever `allowPersonal` is on.
    - Their sub-features (`INVOICING.CATALOG`, `INVENTORY.STOCK_TRANSFERS`) are saved ON and stay dormant until the parent is turned on.
 2. Under **Workspace Settings → Features & Modules** (`/settings?section=features`):
@@ -642,6 +643,7 @@ Replaces the 3 duplicated modals in `AppSidebar.tsx`, `AppHeader.tsx`, and `Cash
 | `OBLIGATIONS` | `obligations.routes.ts`, `workspaceObligationsRouter` | Historical settlement on existing `entry.obligationId` still allowed internally |
 | `OBLIGATIONS.PEER_LINKS` | `peerLinksCashbookRouter`, `peerLinksRouter` (person-scoped checks global lifecycle; propose/accept checks workspace) | Requires `OBLIGATIONS`. `GET /peer-links/users/lookup` stays here for app versions already installed; everything else uses the core `GET /users/lookup` (§7.4) |
 | `TARGETS` | `targets.routes.ts` | Leaf module |
+| `GOALS` | `goals.routes.ts` | Leaf module. Checks `TARGETS` for money and `PROJECTS_TASKS` for a linked project ([goals](goals-architecture.md) §5) |
 | `INVOICING` | `invoicing.routes.ts` (keep `/invoice-logos` public router **unguarded** so already-emailed customer logos still load!) | Requires `OBLIGATIONS` |
 | `INVOICING.CATALOG` | `catalog.routes.ts` | Requires `INVOICING` |
 | `ACCOUNTING` | `chart-of-accounts.routes.ts`, `ledger-reports.routes.ts` | Silent `PostingService` continues running regardless |
@@ -674,6 +676,7 @@ Replaces the 3 duplicated modals in `AppSidebar.tsx`, `AppHeader.tsx`, and `Cash
   - `attendanceScheduler.ts`: Filter `closeCompletedDays()` and session sweeps to workspaces where `TIME_ATTENDANCE` is effectively enabled (`isSuperAdmin = false`).
   - `housingScheduler.ts`: Filter tenancies to landlord workspaces where `HOUSING` is effectively enabled.
   - `targetsScheduler.ts`: Filter targets to workspaces where `TARGETS` is effectively enabled.
+  - `goalsScheduler.ts`: Filter goals to workspaces where `GOALS` is effectively enabled.
   - `deadlineScheduler.ts`: Filter tasks to workspaces where `PROJECTS_TASKS` is effectively enabled.
 
 ### 7.3 Frontend Dynamic Decoupling Checklist (`INCHANGE_CLIENT`)
@@ -732,12 +735,13 @@ An idempotent, insert-only backfill (`src/core/features/feature-backfill.ts`) gu
 - It can also be run by hand: `npm run features:backfill` (skips when the marker matches) or `npm run features:backfill -- --force`.
 
 Steps:
-1. Seed/sync all 21 canonical rows into `platform_features` from `FEATURE_CATALOG` (`WORKFORCE_HR` seeded as `HIDDEN`; all live modules seeded as `PUBLISHED`; `TICKETING` seeded as `PUBLISHED`, `allowPersonal: false`, `allowBusiness: true`, `defaultBusiness: false`). Existing rows are never overwritten.
+1. Seed/sync all 22 canonical rows into `platform_features` from `FEATURE_CATALOG` (`WORKFORCE_HR` seeded as `HIDDEN`; all live modules seeded as `PUBLISHED`; `TICKETING` seeded as `PUBLISHED`, `allowPersonal: false`, `allowBusiness: true`, `defaultBusiness: false`). Existing rows are never overwritten.
 2. For every `Workspace` — **active and deactivated alike**, so a workspace that is reactivated later comes back with the modules its data needs:
    - Inspect real data presence per feature (batched `GROUP BY workspace_id` queries — O(1) queries, not N+1!):
      - `OBLIGATIONS`: `cashbook_obligations` count > 0
      - `OBLIGATIONS.PEER_LINKS`: `peer_links` count > 0
      - `TARGETS`: `targets` count > 0
+     - `GOALS`: `goals` count > 0
      - `INVOICING`: `invoices` count > 0
      - `INVOICING.CATALOG`: `products_services` or `taxes` count > 0
      - `INVENTORY`: `inventory_items` count > 0
@@ -951,7 +955,7 @@ Each phase is independently testable, reviewable, and deployable without breakin
    - sub-feature switches are removed from Settings and the wizard; `/platform` keeps the hierarchy.
 3. **Non-destructive parent OFF → ON** (§2.3): a parent turning off never rewrites its sub-features. Top-level dependents still need `cascadeDependents: true`.
 4. **Default-locked modules** (§2.5):
-   - `OBLIGATIONS` and `TARGETS` are locked ON (`defaultLocked`, `403 FEATURE_DEFAULT_LOCKED`);
+   - `OBLIGATIONS`, `TARGETS` and `GOALS` are locked ON (`defaultLocked`, `403 FEATURE_DEFAULT_LOCKED`);
    - `INVOICING` and `ACCOUNTING` become selectable for business workspaces;
    - the platform default is a live switch.
 5. **Unique business names per owner** (§2.5, migration 0044, `409 DUPLICATE_WORKSPACE_NAME`), with an inline check in the wizard and the rename form.
@@ -964,7 +968,7 @@ Each phase is independently testable, reviewable, and deployable without breakin
 **Reviewer Acceptance Criteria:**
 - [ ] A sub-feature ON and another force-disabled survive their parent going OFF → ON exactly; both are `PARENT_DISABLED` with 403s while the parent is off.
 - [ ] Switching any sub-feature from a workspace is refused with 403, superadmins included; `/platform` overrides still work.
-- [ ] `OBLIGATIONS` / `TARGETS` cannot be switched off. Flipping a platform default locks or unlocks a module live.
+- [ ] `OBLIGATIONS` / `TARGETS` / `GOALS` cannot be switched off. Flipping a platform default locks or unlocks a module live.
 - [ ] A duplicate business name (any case or spacing) is refused with 409 on create and rename. A deleted workspace's name and another user's name are accepted.
 - [ ] Upgrading a database from 0043 with duplicate names applies 0044 cleanly.
 - [ ] Both repositories pass typecheck, build, unit and integration suites, `pnpm verify:ios`, and `LedgerIntegrityService` with zero findings.
