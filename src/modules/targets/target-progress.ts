@@ -276,6 +276,26 @@ export function dailySeries(input: ProgressInput): DayPoint[] {
     return points;
 }
 
+/** Don't call anyone behind until a few working days have actually passed. */
+const MIN_DAYS_BEFORE_BEHIND = 3;
+/** "Behind" means at least this far under where an even pace would be. */
+const BEHIND_THRESHOLD = new Decimal('0.10');
+
+/**
+ * Whether a running target is far enough under an even pace to say so. The one
+ * rule for it: the "behind pace" alert and a goal's pace both ask here.
+ *
+ * Days count from when tracking began: a target picked up partway gets a few
+ * days of its own before being called behind.
+ */
+export function isBehindPace(progress: Progress): boolean {
+    const behind = new Decimal(progress.paceDifference).negated();
+    return progress.status === 'ACTIVE'
+        && progress.workingDaysTracked >= MIN_DAYS_BEFORE_BEHIND
+        && behind.gt(0)
+        && behind.gte(new Decimal(progress.expectedToDate).mul(BEHIND_THRESHOLD));
+}
+
 /** ISO week key, e.g. "2026-W40" — for at-most-weekly alerts. */
 export function isoWeekKey(date: BusinessDate): string {
     const dt = parse(date);

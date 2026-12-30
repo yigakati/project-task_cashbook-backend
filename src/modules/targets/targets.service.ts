@@ -1,5 +1,5 @@
 import { injectable, inject } from 'tsyringe';
-import { keepWhereFeatureEnabled } from '../../core/features/feature-access';
+import { checkWorkspaceFeature, keepWhereFeatureEnabled } from '../../core/features/feature-access';
 import {
     NotificationEntityType,
     NotificationType,
@@ -8,21 +8,31 @@ import {
     TargetContributionKind,
     TargetMetric,
     TargetSource,
-    WorkspaceType,
 } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { DateTime } from 'luxon';
 import { config } from '../../config';
 import { sendEmail } from '../../config/email';
-import { AppError, AuthorizationError, NotFoundError } from '../../core/errors/AppError';
+import { AppError, AuthorizationError, ConflictError, NotFoundError } from '../../core/errors/AppError';
 import { AuditAction, WorkspaceRole } from '../../core/types';
 import { WorkspacePermission, hasWorkspacePermission } from '../../core/types/workspace-permissions';
 import { clockFor, toDateColumn } from '../../core/time/workspace-clock';
 import { NotificationsService } from '../notifications/notifications.service';
+import { alertRecipients } from '../notifications/alert-recipients';
 import { targetAlertEmailTemplate } from '../../utils/emailTemplates';
 import { logger } from '../../utils/logger';
 import {
+    assignGoalAndTargets,
+    followTarget,
+    isOneToOne,
+    lockGoalOfTarget,
+    takeBack,
+} from '../goals/goal-target-link';
+import { standingOf } from '../goals/goal-pace';
+import { assertAssignable } from './assignee';
+import {
     BusinessDate,
+    DayPoint,
     Progress,
     ProgressInput,
     cadenceOf,
@@ -30,6 +40,7 @@ import {
     countWorkingDays,
     dailySeries,
     eachDate,
+    isBehindPace,
     isoWeekKey,
     isoWeekday,
     nextPeriod,
@@ -46,10 +57,6 @@ import {
 
 /** The longest period a target can span. */
 const MAX_PERIOD_DAYS = 5 * 366;
-/** Don't call anyone behind until a few working days have actually passed. */
-const MIN_DAYS_BEFORE_BEHIND_ALERT = 3;
-/** "Behind" means at least this far under where an even pace would be. */
-const BEHIND_THRESHOLD = new Decimal('0.10');
 /** Successive periods created in one pass, if the server was down a long time. */
 const MAX_ROLLOVERS = 36;
 /** Local hour (workspace time) from which the "record today's amount" reminder goes. */
@@ -59,9 +66,13 @@ const TARGET_INCLUDE = {
     cashbooks: { select: { cashbook: { select: { id: true, name: true } } } },
     assignee: { select: { id: true, firstName: true, lastName: true } },
     createdBy: { select: { id: true, firstName: true, lastName: true } },
+    goal: { select: { id: true, title: true, category: true } },
 } satisfies Prisma.TargetInclude;
 
 type TargetRow = Prisma.TargetGetPayload<{ include: typeof TARGET_INCLUDE }>;
+
+/** The app's client, or the transaction of whoever is asking. */
+type Db = PrismaClient | Prisma.TransactionClient;
 
 const CONTRIBUTION_INCLUDE = {
     recordedBy: { select: { id: true, firstName: true, lastName: true } },
@@ -72,10 +83,16 @@ export interface Viewer {
     role: WorkspaceRole | null | undefined;
 }
 
+/** Who measures something when nobody is looking at it: a scheduled pass, or settling a change. */
+export const SYSTEM: Viewer = { userId: '', role: WorkspaceRole.OWNER };
+
 const dateOf = (column: Date): BusinessDate => column.toISOString().slice(0, 10);
+/** What one hand-recorded amount adds to its target. */
+const signedAmount = (kind: TargetContributionKind, amount: Decimal | string) =>
+    (kind === TargetContributionKind.WITHDRAWAL ? new Decimal(amount).negated() : new Decimal(amount));
 const minDate = (a: BusinessDate, b: BusinessDate) => (a < b ? a : b);
 const maxDate = (a: BusinessDate, b: BusinessDate) => (a > b ? a : b);
-const formatAmount = (value: string | Decimal, currency: string) =>
+export const formatAmount = (value: string | Decimal, currency: string) =>
     `${currency} ${Number(value).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 
 /**
@@ -155,8 +172,10 @@ export class TargetsService {
             })
             : [];
 
-        const data = await Promise.all([...mine, ...others].map(async (row) => ({
-            ...this.toView(row, viewer, today),
+        const rows = [...mine, ...others];
+        const showGoals = await this.showsGoals(workspaceId, viewer, rows);
+        const data = await Promise.all(rows.map(async (row) => ({
+            ...this.toView(row, viewer, today, showGoals),
             progress: await this.progressFor(row, today, timezone),
         })));
         return { data, today, canManage: hasWorkspacePermission(viewer.role, WorkspacePermission.MANAGE_TARGETS) };
@@ -168,18 +187,65 @@ export class TargetsService {
         const daily = await this.dailyTotals(row, today, timezone);
         const input = this.progressInput(row, today, daily);
         return {
-            ...this.toView(row, viewer, today),
+            ...this.toView(row, viewer, today, await this.showsGoals(workspaceId, viewer, [row])),
             today,
             progress: computeProgress(input),
             series: dailySeries(input),
         };
     }
 
+    /**
+     * The targets that measure these goals, by goal, oldest first, each as
+     * `get` would show it. For GoalsService, which has already decided who may
+     * see the goals; inside a transaction it sees that transaction's changes.
+     */
+    async linkedTo(
+        workspaceId: string,
+        goalIds: string[],
+        viewer: Viewer,
+        { db = this.prisma, now = new Date(), withSeries = false }: { db?: Db; now?: Date; withSeries?: boolean } = {},
+    ) {
+        const rows = goalIds.length === 0 ? [] : await db.target.findMany({
+            where: { workspaceId, goalId: { in: goalIds } },
+            include: TARGET_INCLUDE,
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
+        const { today, timezone } = await this.workspaceToday(workspaceId, now, db);
+        const linked = await Promise.all(rows.map(async (row) => {
+            const input = this.progressInput(row, today, await this.dailyTotals(row, today, timezone, db));
+            return {
+                ...this.toView(row, viewer, today, true),
+                today,
+                progress: computeProgress(input),
+                series: withSeries ? dailySeries(input) : [] as DayPoint[],
+            };
+        }));
+
+        const byGoal = new Map<string, typeof linked>();
+        for (const target of linked) {
+            const goalId = target.goal!.id;
+            byGoal.set(goalId, [...(byGoal.get(goalId) ?? []), target]);
+        }
+        return byGoal;
+    }
+
     // ─── Writing ───────────────────────────────────────
 
     async create(workspaceId: string, actorId: string, dto: CreateTargetDto) {
-        const workspace = await this.workspace(workspaceId);
-        const { today } = await this.workspaceToday(workspaceId);
+        const target = await this.prisma.$transaction((tx) => this.createWithin(tx, workspaceId, actorId, dto));
+        return this.get(workspaceId, target.id, { userId: actorId, role: WorkspaceRole.OWNER });
+    }
+
+    /** `create`, inside the caller's transaction: refused or rolled back, it leaves nothing behind. */
+    async createWithin(
+        tx: Prisma.TransactionClient,
+        workspaceId: string,
+        actorId: string,
+        dto: CreateTargetDto,
+        goalId: string | null = null,
+    ) {
+        const workspace = await this.workspace(workspaceId, tx);
+        const { today } = await this.workspaceToday(workspaceId, new Date(), tx);
         const period = dto.period.kind === 'preset'
             ? resolvePreset(dto.period.preset, today)
             : { startDate: dto.period.startDate, endDate: dto.period.endDate };
@@ -187,57 +253,76 @@ export class TargetsService {
         const workingDays = [...new Set(dto.workingDays)].sort();
         this.assertPeriod(period.startDate, period.endDate, workingDays);
         this.assertSourceFields(dto.source, dto);
-        await this.assertAssignee(workspace, dto.assigneeId);
-        const cashbookIds = await this.validCashbookIds(workspaceId, dto.cashbookIds);
+        await assertAssignable(tx, workspace, dto.assigneeId, 'target');
+        const cashbookIds = await this.validCashbookIds(workspaceId, dto.cashbookIds, tx);
         const amount = new Decimal(dto.amount);
         const opening = this.resolveOpening(new Decimal(dto.openingAmount), dto.openingDate, null, period, today, amount);
 
-        const target = await this.prisma.$transaction(async (tx) => {
-            const created = await tx.target.create({
-                data: {
-                    workspaceId,
-                    name: dto.name,
-                    source: dto.source as TargetSource,
-                    metric: dto.metric as TargetMetric,
-                    amount,
-                    currency: workspace.defaultCurrency,
-                    startDate: toDateColumn(period.startDate),
-                    endDate: toDateColumn(period.endDate),
-                    workingDays,
-                    assigneeId: dto.assigneeId,
-                    openingAmount: opening.amount,
-                    openingDate: opening.date ? toDateColumn(opening.date) : null,
-                    repeats: dto.repeats,
-                    alertsEnabled: dto.alertsEnabled,
-                    emailAlerts: dto.emailAlerts,
-                    remindToRecord: dto.remindToRecord,
-                    createdById: actorId,
-                    cashbooks: { create: cashbookIds.map((cashbookId) => ({ cashbookId })) },
-                },
-            });
-            await tx.auditLog.create({
-                data: {
-                    userId: actorId,
-                    workspaceId,
-                    action: AuditAction.TARGET_CREATED,
-                    resource: 'target',
-                    resourceId: created.id,
-                    details: {
-                        name: dto.name, source: dto.source, amount: dto.amount, openingAmount: dto.openingAmount, ...period,
-                    } as Prisma.InputJsonValue,
-                },
-            });
-            return created;
+        const created = await tx.target.create({
+            data: {
+                workspaceId,
+                goalId,
+                name: dto.name,
+                source: dto.source as TargetSource,
+                metric: dto.metric as TargetMetric,
+                amount,
+                currency: workspace.defaultCurrency,
+                startDate: toDateColumn(period.startDate),
+                endDate: toDateColumn(period.endDate),
+                workingDays,
+                assigneeId: dto.assigneeId,
+                openingAmount: opening.amount,
+                openingDate: opening.date ? toDateColumn(opening.date) : null,
+                repeats: dto.repeats,
+                alertsEnabled: dto.alertsEnabled,
+                emailAlerts: dto.emailAlerts,
+                remindToRecord: dto.remindToRecord,
+                createdById: actorId,
+                cashbooks: { create: cashbookIds.map((cashbookId) => ({ cashbookId })) },
+            },
         });
-
-        return this.get(workspaceId, target.id, { userId: actorId, role: WorkspaceRole.OWNER });
+        await tx.auditLog.create({
+            data: {
+                userId: actorId,
+                workspaceId,
+                action: AuditAction.TARGET_CREATED,
+                resource: 'target',
+                resourceId: created.id,
+                details: {
+                    name: dto.name, source: dto.source, amount: dto.amount, openingAmount: dto.openingAmount, ...period,
+                    ...(goalId && { goalId }),
+                } as Prisma.InputJsonValue,
+            },
+        });
+        return created;
     }
 
     async update(workspaceId: string, targetId: string, actorId: string, dto: UpdateTargetDto) {
-        const existing = await this.prisma.target.findFirst({ where: { id: targetId, workspaceId } });
+        await this.prisma.$transaction(async (tx) => {
+            const found = await tx.target.findFirst({ where: { id: targetId, workspaceId }, select: { id: true } });
+            if (!found) throw new NotFoundError('Target');
+            const goalId = await this.lockWithGoal(tx, targetId);
+            const { before, changed } = await this.updateWithin(tx, workspaceId, targetId, actorId, dto);
+            if (goalId) await this.keepGoalInStep(tx, workspaceId, goalId, before, dto, changed);
+        });
+        return this.get(workspaceId, targetId, { userId: actorId, role: WorkspaceRole.OWNER });
+    }
+
+    /**
+     * `update`, inside the caller's transaction and without touching the goal
+     * the target belongs to. A caller changing the goal as well holds its lock.
+     */
+    async updateWithin(
+        tx: Prisma.TransactionClient, workspaceId: string, targetId: string, actorId: string, dto: UpdateTargetDto,
+    ) {
+        await this.lockTarget(tx, targetId);
+        const existing = await tx.target.findFirst({
+            where: { id: targetId, workspaceId },
+            include: { cashbooks: { select: { cashbookId: true } } },
+        });
         if (!existing) throw new NotFoundError('Target');
-        const workspace = await this.workspace(workspaceId);
-        const { today } = await this.workspaceToday(workspaceId);
+        const workspace = await this.workspace(workspaceId, tx);
+        const { today } = await this.workspaceToday(workspaceId, new Date(), tx);
 
         const period = dto.period
             ? dto.period.kind === 'preset'
@@ -247,8 +332,8 @@ export class TargetsService {
         const workingDays = dto.workingDays ? [...new Set(dto.workingDays)].sort() : existing.workingDays;
         this.assertPeriod(period.startDate, period.endDate, workingDays);
         this.assertSourceFields(existing.source, dto);
-        if (dto.assigneeId !== undefined) await this.assertAssignee(workspace, dto.assigneeId);
-        const cashbookIds = dto.cashbookIds ? await this.validCashbookIds(workspaceId, dto.cashbookIds) : null;
+        if (dto.assigneeId !== undefined) await assertAssignable(tx, workspace, dto.assigneeId, 'target');
+        const cashbookIds = dto.cashbookIds ? await this.validCashbookIds(workspaceId, dto.cashbookIds, tx) : null;
 
         const amount = dto.amount !== undefined ? new Decimal(dto.amount) : new Decimal(existing.amount);
         const openingTouched = dto.openingAmount !== undefined || dto.openingDate !== undefined || dto.period !== undefined;
@@ -261,7 +346,7 @@ export class TargetsService {
             amount,
         );
         if (existing.source === TargetSource.MANUAL && (openingTouched || dto.period)) {
-            await this.assertRecordsFit(targetId, period, opening.amount.gt(0) ? opening.date : null);
+            await this.assertRecordsFit(targetId, period, opening.amount.gt(0) ? opening.date : null, tx);
         }
 
         // A changed goal is a new question: earlier "reached" and "behind"
@@ -270,59 +355,120 @@ export class TargetsService {
             || dto.workingDays !== undefined || dto.cashbookIds !== undefined || dto.assigneeId !== undefined
             || dto.openingAmount !== undefined || dto.openingDate !== undefined;
 
-        await this.prisma.$transaction(async (tx) => {
-            await tx.target.update({
-                where: { id: targetId },
-                data: {
-                    ...(dto.name !== undefined && { name: dto.name }),
-                    ...(dto.metric !== undefined && { metric: dto.metric as TargetMetric }),
-                    ...(dto.amount !== undefined && { amount }),
-                    ...(dto.period && {
-                        startDate: toDateColumn(period.startDate),
-                        endDate: toDateColumn(period.endDate),
-                    }),
-                    ...(dto.workingDays && { workingDays }),
-                    ...(dto.assigneeId !== undefined && { assigneeId: dto.assigneeId }),
-                    ...(openingTouched && {
-                        openingAmount: opening.amount,
-                        openingDate: opening.date ? toDateColumn(opening.date) : null,
-                    }),
-                    ...(dto.repeats !== undefined && { repeats: dto.repeats }),
-                    ...(dto.alertsEnabled !== undefined && { alertsEnabled: dto.alertsEnabled }),
-                    ...(dto.emailAlerts !== undefined && { emailAlerts: dto.emailAlerts }),
-                    ...(dto.remindToRecord !== undefined && { remindToRecord: dto.remindToRecord }),
-                    ...(goalChanged && { achievedAt: null, lastBehindAlertWeek: null, endedNotifiedAt: null }),
-                },
-            });
-            if (cashbookIds) {
-                await tx.targetCashbook.deleteMany({ where: { targetId } });
-                await tx.targetCashbook.createMany({ data: cashbookIds.map((cashbookId) => ({ targetId, cashbookId })) });
-            }
-            await tx.auditLog.create({
-                data: {
-                    userId: actorId,
-                    workspaceId,
-                    action: AuditAction.TARGET_UPDATED,
-                    resource: 'target',
-                    resourceId: targetId,
-                    details: dto as unknown as Prisma.InputJsonValue,
-                },
-            });
+        await tx.target.update({
+            where: { id: targetId },
+            data: {
+                ...(dto.name !== undefined && { name: dto.name }),
+                ...(dto.metric !== undefined && { metric: dto.metric as TargetMetric }),
+                ...(dto.amount !== undefined && { amount }),
+                ...(dto.period && {
+                    startDate: toDateColumn(period.startDate),
+                    endDate: toDateColumn(period.endDate),
+                }),
+                ...(dto.workingDays && { workingDays }),
+                ...(dto.assigneeId !== undefined && { assigneeId: dto.assigneeId }),
+                ...(openingTouched && {
+                    openingAmount: opening.amount,
+                    openingDate: opening.date ? toDateColumn(opening.date) : null,
+                }),
+                ...(dto.repeats !== undefined && { repeats: dto.repeats }),
+                ...(dto.alertsEnabled !== undefined && { alertsEnabled: dto.alertsEnabled }),
+                ...(dto.emailAlerts !== undefined && { emailAlerts: dto.emailAlerts }),
+                ...(dto.remindToRecord !== undefined && { remindToRecord: dto.remindToRecord }),
+                ...(goalChanged && { achievedAt: null, lastBehindAlertWeek: null, endedNotifiedAt: null }),
+            },
+        });
+        if (cashbookIds) {
+            await tx.targetCashbook.deleteMany({ where: { targetId } });
+            await tx.targetCashbook.createMany({ data: cashbookIds.map((cashbookId) => ({ targetId, cashbookId })) });
+        }
+        await tx.auditLog.create({
+            data: {
+                userId: actorId,
+                workspaceId,
+                action: AuditAction.TARGET_UPDATED,
+                resource: 'target',
+                resourceId: targetId,
+                details: dto as unknown as Prisma.InputJsonValue,
+            },
         });
 
-        return this.get(workspaceId, targetId, { userId: actorId, role: WorkspaceRole.OWNER });
+        const start = dateOf(existing.startDate);
+        const end = dateOf(existing.endDate);
+        const openingDate = existing.openingDate ? dateOf(existing.openingDate) : null;
+        const sameList = (a: Array<string | number>, b: Array<string | number>) => [...a].sort().join() === [...b].sort().join();
+        return {
+            before: existing,
+            /** What is different now, as opposed to merely sent. */
+            changed: {
+                name: dto.name !== undefined && dto.name !== existing.name ? dto.name : undefined,
+                startDate: period.startDate !== start ? period.startDate : undefined,
+                endDate: period.endDate !== end ? period.endDate : undefined,
+                assignee: dto.assigneeId !== undefined && dto.assigneeId !== existing.assigneeId,
+                /** Anything that decides how much has been reached. */
+                measure: period.startDate !== start || period.endDate !== end
+                    || !amount.eq(existing.amount)
+                    || (dto.metric !== undefined && dto.metric !== existing.metric)
+                    || !sameList(workingDays, existing.workingDays)
+                    || (dto.assigneeId !== undefined && dto.assigneeId !== existing.assigneeId)
+                    || (openingTouched && (!opening.amount.eq(existing.openingAmount) || opening.date !== openingDate))
+                    || (cashbookIds !== null && !sameList(cashbookIds, existing.cashbooks.map((c) => c.cashbookId))),
+            },
+        };
+    }
+
+    /** Carry a change made here over to the goal this target measures (docs/goals-architecture.md §3). */
+    private async keepGoalInStep(
+        tx: Prisma.TransactionClient,
+        workspaceId: string,
+        goalId: string,
+        before: { id: string; startDate: Date },
+        dto: UpdateTargetDto,
+        changed: Awaited<ReturnType<TargetsService['updateWithin']>>['changed'],
+    ) {
+        if (changed.assignee) {
+            const others = await tx.target.count({ where: { goalId, archivedAt: null, id: { not: before.id } } });
+            if (others > 0) {
+                throw new AppError(
+                    "This target measures a goal together with others, so they are all for the same person. Change who it's for on the goal.",
+                    400,
+                    'TARGET_LINKED_TO_GOAL',
+                );
+            }
+            await assignGoalAndTargets(tx, goalId, dto.assigneeId ?? null);
+        }
+        if (await isOneToOne(tx, goalId, before.id)) {
+            await followTarget(tx, goalId, { startDate: changed.startDate ?? dateOf(before.startDate) }, changed);
+        }
+        if (changed.measure) await this.recheckGoal(tx, workspaceId, goalId);
+    }
+
+    /**
+     * Ask again what a goal has reached, after a change here that can make it
+     * untrue. Only takes things back: getting somewhere new is noticed by the
+     * goal's own next pass, which also tells people.
+     *
+     * With no live target left there is nothing to ask. Putting the last one
+     * away is tidying up, not a correction, so what was reached stands.
+     */
+    private async recheckGoal(tx: Prisma.TransactionClient, workspaceId: string, goalId: string) {
+        const linked = (await this.linkedTo(workspaceId, [goalId], SYSTEM, { db: tx })).get(goalId) ?? [];
+        const live = linked.filter((t) => !t.archivedAt).map((t) => ({ ...t, archived: false }));
+        if (live.length > 0) await takeBack(tx, goalId, standingOf(live));
     }
 
     async setArchived(workspaceId: string, targetId: string, actorId: string, archive: boolean) {
-        const existing = await this.prisma.target.findFirst({ where: { id: targetId, workspaceId } });
+        const existing = await this.prisma.target.findFirst({ where: { id: targetId, workspaceId }, select: { id: true } });
         if (!existing) throw new NotFoundError('Target');
 
-        if (Boolean(existing.archivedAt) !== archive) {
-            await this.prisma.target.update({
-                where: { id: targetId },
+        await this.prisma.$transaction(async (tx) => {
+            const goalId = await this.lockWithGoal(tx, targetId);
+            const { count: moved } = await tx.target.updateMany({
+                where: { id: targetId, archivedAt: archive ? null : { not: null } },
                 data: { archivedAt: archive ? new Date() : null },
             });
-            await this.prisma.auditLog.create({
+            if (moved === 0) return; // Already as asked.
+            await tx.auditLog.create({
                 data: {
                     userId: actorId,
                     workspaceId,
@@ -331,7 +477,9 @@ export class TargetsService {
                     resourceId: targetId,
                 },
             });
-        }
+            // A goal counts its live targets, so it is measured by others now.
+            if (goalId) await this.recheckGoal(tx, workspaceId, goalId);
+        });
         return this.get(workspaceId, targetId, { userId: actorId, role: WorkspaceRole.OWNER });
     }
 
@@ -339,16 +487,21 @@ export class TargetsService {
     async remove(workspaceId: string, targetId: string, actorId: string) {
         const existing = await this.prisma.target.findFirst({ where: { id: targetId, workspaceId } });
         if (!existing) throw new NotFoundError('Target');
-        await this.prisma.target.delete({ where: { id: targetId } });
-        await this.prisma.auditLog.create({
-            data: {
-                userId: actorId,
-                workspaceId,
-                action: AuditAction.TARGET_DELETED,
-                resource: 'target',
-                resourceId: targetId,
-                details: { name: existing.name } as Prisma.InputJsonValue,
-            },
+        await this.prisma.$transaction(async (tx) => {
+            // The goal it measures stays; the foreign key clears its primaryTargetId.
+            const goalId = await this.lockWithGoal(tx, targetId);
+            await tx.target.delete({ where: { id: targetId } });
+            await tx.auditLog.create({
+                data: {
+                    userId: actorId,
+                    workspaceId,
+                    action: AuditAction.TARGET_DELETED,
+                    resource: 'target',
+                    resourceId: targetId,
+                    details: { name: existing.name, ...(goalId && { goalId }) } as Prisma.InputJsonValue,
+                },
+            });
+            if (goalId) await this.recheckGoal(tx, workspaceId, goalId);
         });
     }
 
@@ -411,12 +564,12 @@ export class TargetsService {
         workspaceId: string, targetId: string, contributionId: string, viewer: Viewer, dto: UpdateContributionDto,
     ) {
         const target = await this.findVisible(workspaceId, targetId, viewer);
-        const existing = await this.editableContribution(target, contributionId, viewer);
         const { today } = await this.workspaceToday(workspaceId);
-        if (dto.date !== undefined) this.assertRecordDate(target, dto.date, today);
 
         const updated = await this.prisma.$transaction(async (tx) => {
-            await this.lockTarget(tx, targetId);
+            const goalId = await this.lockWithGoal(tx, targetId);
+            const existing = await this.editableContribution(tx, target, contributionId, viewer);
+            if (dto.date !== undefined) this.assertRecordDate(target, dto.date, today);
             const row = await tx.targetContribution.update({
                 where: { id: existing.id },
                 data: {
@@ -444,6 +597,12 @@ export class TargetsService {
                     } as unknown as Prisma.InputJsonValue,
                 },
             });
+            // Counting for less than it did means the goal may never have got
+            // where it said. A new note doesn't, nor does another day: every day
+            // a record can have is inside the period, so the total is the same.
+            if (goalId && signedAmount(row.kind, row.amount).lt(signedAmount(existing.kind, existing.amount))) {
+                await this.recheckGoal(tx, workspaceId, goalId);
+            }
             return row;
         });
         return this.toContributionView(updated, target, viewer);
@@ -451,10 +610,10 @@ export class TargetsService {
 
     async deleteContribution(workspaceId: string, targetId: string, contributionId: string, viewer: Viewer) {
         const target = await this.findVisible(workspaceId, targetId, viewer);
-        const existing = await this.editableContribution(target, contributionId, viewer);
 
         await this.prisma.$transaction(async (tx) => {
-            await this.lockTarget(tx, targetId);
+            const goalId = await this.lockWithGoal(tx, targetId);
+            const existing = await this.editableContribution(tx, target, contributionId, viewer);
             await tx.targetContribution.delete({ where: { id: existing.id } });
             await this.assertNotOverdrawn(tx, target);
             await tx.auditLog.create({
@@ -469,6 +628,7 @@ export class TargetsService {
                     } as Prisma.InputJsonValue,
                 },
             });
+            if (goalId && existing.kind === TargetContributionKind.ADDITION) await this.recheckGoal(tx, workspaceId, goalId);
         });
     }
 
@@ -520,7 +680,8 @@ export class TargetsService {
                             endDate: toDateColumn(period.endDate),
                             workingDays: current.workingDays,
                             assigneeId: current.assigneeId,
-                            // Each period starts from nothing: the opening amount belonged to the first.
+                            // Each period starts from nothing: the opening amount belonged to the first,
+                            // and so did the goal, which would otherwise grow with every period.
                             repeats: true,
                             previousId: current.id,
                             alertsEnabled: current.alertsEnabled,
@@ -600,15 +761,8 @@ export class TargetsService {
             }, true);
         }
 
+        if (!isBehindPace(progress)) return 0;
         const behind = new Decimal(progress.paceDifference).negated();
-        const expected = new Decimal(progress.expectedToDate);
-        // Counted from when tracking began: a target picked up partway gets a
-        // few days of its own before being called behind.
-        const isBehind = progress.status === 'ACTIVE'
-            && progress.workingDaysTracked >= MIN_DAYS_BEFORE_BEHIND_ALERT
-            && behind.gt(0)
-            && behind.gte(expected.mul(BEHIND_THRESHOLD));
-        if (!isBehind) return 0;
 
         const week = isoWeekKey(today);
         const claimed = await this.prisma.target.updateMany({
@@ -687,11 +841,7 @@ export class TargetsService {
         }, false);
     }
 
-    /**
-     * Tell the people a target concerns. A person's own target: them, and for
-     * the outcome also whoever set it. A business target: whoever set it and
-     * the workspace owner. Only people still in the workspace.
-     */
+    /** Tell the people a target concerns; `includeSetter` for the outcome, not the nudges along the way. */
     private async notify(
         target: TargetRow,
         type: NotificationType,
@@ -699,32 +849,7 @@ export class TargetsService {
         message: { title: string; body: string },
         includeSetter: boolean,
     ): Promise<number> {
-        const workspace = await this.prisma.workspace.findUniqueOrThrow({
-            where: { id: target.workspaceId },
-            select: { ownerId: true },
-        });
-        const ids = new Set<string>();
-        if (target.assigneeId) {
-            ids.add(target.assigneeId);
-            if (includeSetter) ids.add(target.createdById);
-        } else {
-            ids.add(target.createdById);
-            ids.add(workspace.ownerId);
-        }
-
-        const recipients = await this.prisma.user.findMany({
-            where: {
-                id: { in: [...ids] },
-                isActive: true,
-                deletedAt: null,
-                OR: [
-                    { id: workspace.ownerId },
-                    { workspaceMemberships: { some: { workspaceId: target.workspaceId } } },
-                ],
-            },
-            select: { id: true, email: true, firstName: true },
-        });
-
+        const recipients = await alertRecipients(this.prisma, target, includeSetter);
         for (const user of recipients) {
             NotificationsService.dispatch({
                 type,
@@ -773,8 +898,14 @@ export class TargetsService {
         return row;
     }
 
-    private async workspace(workspaceId: string) {
-        const workspace = await this.prisma.workspace.findUnique({
+    /** Whether to say which goal a target measures: not while Goals is off. Asked only if there is one. */
+    private async showsGoals(workspaceId: string, viewer: Viewer, rows: TargetRow[]) {
+        if (!rows.some((row) => row.goal)) return false;
+        return (await checkWorkspaceFeature(workspaceId, 'GOALS', viewer.userId, { db: this.prisma })).enabled;
+    }
+
+    private async workspace(workspaceId: string, db: Db = this.prisma) {
+        const workspace = await db.workspace.findUnique({
             where: { id: workspaceId },
             select: { id: true, type: true, ownerId: true, defaultCurrency: true, isActive: true },
         });
@@ -782,10 +913,10 @@ export class TargetsService {
         return workspace;
     }
 
-    private async workspaceToday(workspaceId: string, now = new Date()) {
+    private async workspaceToday(workspaceId: string, now = new Date(), db: Db = this.prisma) {
         const [clock, workspace] = await Promise.all([
-            clockFor(this.prisma, workspaceId),
-            this.prisma.workspace.findUnique({ where: { id: workspaceId }, select: { timezone: true } }),
+            clockFor(db, workspaceId),
+            db.workspace.findUnique({ where: { id: workspaceId }, select: { timezone: true } }),
         ]);
         return { today: clock.businessDate(now), timezone: workspace?.timezone ?? 'Africa/Kampala' };
     }
@@ -848,9 +979,10 @@ export class TargetsService {
         targetId: string,
         period: { startDate: BusinessDate; endDate: BusinessDate },
         openingDate: BusinessDate | null,
+        db: Db,
     ) {
         const from = openingDate ?? period.startDate;
-        const outside = await this.prisma.targetContribution.count({
+        const outside = await db.targetContribution.count({
             where: {
                 targetId,
                 OR: [{ date: { lt: toDateColumn(from) } }, { date: { gt: toDateColumn(period.endDate) } }],
@@ -914,6 +1046,22 @@ export class TargetsService {
         await tx.$queryRaw`SELECT id FROM targets WHERE id = ${targetId}::uuid FOR UPDATE`;
     }
 
+    /**
+     * `lockTarget`, and before it the goal the target measures, if any: for a
+     * change the goal has to hear about. Says which goal that is.
+     */
+    private async lockWithGoal(tx: Prisma.TransactionClient, targetId: string): Promise<string | null> {
+        const goalId = await lockGoalOfTarget(tx, targetId);
+        await this.lockTarget(tx, targetId);
+        const now = await tx.target.findUnique({ where: { id: targetId }, select: { goalId: true } });
+        // Linked in the instant between the two locks. Locking that goal now
+        // would be the wrong way round, and could deadlock.
+        if (now && now.goalId !== goalId) {
+            throw new ConflictError('Someone else just changed this target. Reload it and try again.');
+        }
+        return goalId;
+    }
+
     /** Money can only come out once it has gone in: the opening amount plus additions, less withdrawals, stays ≥ 0. */
     private async assertNotOverdrawn(tx: Prisma.TransactionClient, target: TargetRow) {
         const sums = await tx.targetContribution.groupBy({
@@ -935,9 +1083,9 @@ export class TargetsService {
         }
     }
 
-    private async editableContribution(target: TargetRow, contributionId: string, viewer: Viewer) {
+    private async editableContribution(db: Db, target: TargetRow, contributionId: string, viewer: Viewer) {
         const row = target.source === TargetSource.MANUAL
-            ? await this.prisma.targetContribution.findFirst({ where: { id: contributionId, targetId: target.id } })
+            ? await db.targetContribution.findFirst({ where: { id: contributionId, targetId: target.id } })
             : null;
         if (!row) throw new NotFoundError('Record');
         if (target.archivedAt) throw new AppError('Restore the target to change its records.', 400, 'TARGET_ARCHIVED');
@@ -967,23 +1115,10 @@ export class TargetsService {
         };
     }
 
-    private async assertAssignee(workspace: { id: string; type: WorkspaceType; ownerId: string }, assigneeId: string | null) {
-        if (!assigneeId) return;
-        if (workspace.type === WorkspaceType.PERSONAL) {
-            throw new AppError('A personal workspace has only one person; leave the target unassigned.', 400, 'INVALID_ASSIGNEE');
-        }
-        if (assigneeId === workspace.ownerId) return;
-        const member = await this.prisma.workspaceMember.findUnique({
-            where: { workspaceId_userId: { workspaceId: workspace.id, userId: assigneeId } },
-            select: { userId: true },
-        });
-        if (!member) throw new AppError('That person is not a member of this workspace.', 400, 'INVALID_ASSIGNEE');
-    }
-
-    private async validCashbookIds(workspaceId: string, ids: string[]) {
+    private async validCashbookIds(workspaceId: string, ids: string[], db: Db) {
         const unique = [...new Set(ids)];
         if (unique.length === 0) return [];
-        const found = await this.prisma.cashbook.findMany({
+        const found = await db.cashbook.findMany({
             where: { id: { in: unique }, workspaceId, isActive: true },
             select: { id: true },
         });
@@ -1002,7 +1137,7 @@ export class TargetsService {
      * NET counts a charge on money received as money out, matching how the
      * book's totals and the entry list's summary treat it.
      */
-    private async dailyTotals(target: TargetRow | Prisma.TargetGetPayload<object>, today: BusinessDate, timezone: string) {
+    private async dailyTotals(target: TargetRow, today: BusinessDate, timezone: string, db: Db = this.prisma) {
         const start = dateOf(target.startDate);
         const end = dateOf(target.endDate);
         const last = today < end ? today : end;
@@ -1010,7 +1145,7 @@ export class TargetsService {
         if (last < start) return daily;
 
         if (target.source === TargetSource.MANUAL) {
-            const rows = await this.prisma.targetContribution.groupBy({
+            const rows = await db.targetContribution.groupBy({
                 by: ['date', 'kind'],
                 where: { targetId: target.id, date: { gte: toDateColumn(start), lte: toDateColumn(last) } },
                 _sum: { amount: true },
@@ -1024,11 +1159,11 @@ export class TargetsService {
             return daily;
         }
 
-        const clock = await clockFor(this.prisma, target.workspaceId);
+        const clock = await clockFor(db, target.workspaceId);
         const fromUtc = clock.businessDateRangeUtc(start).startUtc;
         const toUtc = clock.businessDateRangeUtc(last).endUtc;
 
-        const scoped = await this.prisma.targetCashbook.findMany({
+        const scoped = await db.targetCashbook.findMany({
             where: { targetId: target.id },
             select: { cashbookId: true },
         });
@@ -1039,7 +1174,7 @@ export class TargetsService {
                               ELSE -(e.amount + COALESCE(e.charge_amount, 0)) END`
             : Prisma.sql`CASE WHEN e.type = 'INCOME' THEN e.amount ELSE 0 END`;
 
-        const rows = await this.prisma.$queryRaw<Array<{ day: Date; total: Prisma.Decimal | null }>>`
+        const rows = await db.$queryRaw<Array<{ day: Date; total: Prisma.Decimal | null }>>`
             SELECT (e.entry_date AT TIME ZONE 'UTC' AT TIME ZONE ${timezone})::date AS day,
                    SUM(${valueSql}) AS total
             FROM entries e
@@ -1087,7 +1222,7 @@ export class TargetsService {
         return computeProgress(this.progressInput(row, today, daily));
     }
 
-    private toView(row: TargetRow, viewer: Viewer, today: BusinessDate) {
+    private toView(row: TargetRow, viewer: Viewer, today: BusinessDate, showGoal: boolean) {
         const opening = new Decimal(row.openingAmount);
         return {
             id: row.id,
@@ -1114,6 +1249,8 @@ export class TargetsService {
             cashbooks: row.cashbooks.map((c) => c.cashbook),
             assignee: row.assignee,
             createdBy: row.createdBy,
+            /** The goal this measures. Null for a standalone target. */
+            goal: showGoal ? row.goal : null,
             isMine: row.assigneeId === viewer.userId,
             canRecord: this.canRecord(row, viewer),
             /** Days a hand-recorded amount can be dated; null for book targets. */
