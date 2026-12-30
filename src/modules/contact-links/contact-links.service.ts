@@ -16,15 +16,24 @@ import {
     WorkspaceProfileIncompleteError,
 } from '../../core/errors/AppError';
 import { AuditAction, WorkspaceRole } from '../../core/types';
-import { hasWorkspacePermission, WorkspacePermission } from '../../core/types/workspace-permissions';
+import {
+    hasWorkspacePermission,
+    WorkspacePermission,
+} from '../../core/types/workspace-permissions';
 import { checkProfileCompleteness } from '../workspace-profile/workspace-profile.dto';
 import { ensureWorkspaceProfile } from '../workspace-profile/workspace-profile.helpers';
 import { NotificationsService, NotificationJobData } from '../notifications/notifications.service';
-import { rentalNotify } from '../housing/housing-access';
+import { rentalNotify, resolveRecipientNotificationWorkspaceId } from '../housing/housing-access';
 import { housingLabel, propertySelect } from '../housing/housing-properties.service';
 import { withFinancialTransaction } from '../../core/db/transaction';
-import { isGloballyWithdrawn } from '../../core/features/feature-access';
-import { entryRecipient, findLinkedContactForRecipient } from '../shared-entries/shared-entries.lifecycle';
+import {
+    assertNotGloballyWithdrawn,
+    isGloballyWithdrawn,
+} from '../../core/features/feature-access';
+import {
+    entryRecipient,
+    findLinkedContactForRecipient,
+} from '../shared-entries/shared-entries.lifecycle';
 import { sendEmail } from '../../config/email';
 import {
     contactInviteSignupEmailTemplate,
@@ -107,7 +116,7 @@ export async function lockContactLinkEmail(
 
 @injectable()
 export class ContactLinksService {
-    constructor(@inject('PrismaClient') private prisma: PrismaClient) { }
+    constructor(@inject('PrismaClient') private prisma: PrismaClient) {}
 
     // ─── Lookup ────────────────────────────────────────
 
@@ -208,130 +217,137 @@ export class ContactLinksService {
     ) {
         const normalized = dto.email.trim().toLowerCase();
 
-        const { request, senderName, recipient } = await withFinancialTransaction(
-            this.prisma,
-            async (tx) => {
-                // Share the same (workspace, email) advisory lock with Housing
-                // invites so simultaneous requests never hit a P2002 500 error.
-                await lockContactLinkEmail(tx, workspaceId, normalized);
+        const { request, senderName, recipient, recipientNotificationWorkspaceId } =
+            await withFinancialTransaction(
+                this.prisma,
+                async (tx) => {
+                    // Share the same (workspace, email) advisory lock with Housing
+                    // invites so simultaneous requests never hit a P2002 500 error.
+                    await lockContactLinkEmail(tx, workspaceId, normalized);
 
-                // An invite does not require an account. Someone who has never heard
-                // of the app is exactly who this reaches: the request is filed against
-                // their address, emailed to them, and waits. Signing up later is what
-                // hands it to them to accept or decline, like any other.
-                const recipient = await tx.user.findUnique({
-                    where: { email: normalized },
-                    select: { id: true, firstName: true, isActive: true },
-                });
-
-                // A deactivated account is a dead end — the address cannot be invited
-                // to sign up either, because it is already taken.
-                if (recipient && !recipient.isActive) {
-                    throw new NotFoundError('No active user found with that email');
-                }
-
-                // Their own address. Checked here and not only in the UI: a request to
-                // yourself could never be accepted (the workspace pair would be the
-                // same person's, and a link needs two distinct workspaces), so it
-                // would sit pending forever rather than fail honestly.
-                if (recipient && recipient.id === requesterUserId) {
-                    throw new AppError(
-                        'That is your own account. You cannot invite yourself as a contact.',
-                        400,
-                        'SELF_REQUEST',
-                    );
-                }
-
-                if (recipient) {
-                    const existingLink = await findLinkedContactForRecipient(
-                        tx,
-                        workspaceId,
-                        recipient.id,
-                    );
-                    if (existingLink) {
-                        throw new ConflictError('You are already connected to this person');
-                    }
-                }
-
-                // Resolve what this connection should attach to, so an org that was
-                // already recorded by hand keeps its entries and invoices rather than
-                // gaining a second row beside them (never matching STAFF rows).
-                const targetContact = dto.contactId
-                    ? await this.assertLinkableContact(workspaceId, dto.contactId, tx)
-                    : await this.findContactByEmail(workspaceId, normalized, tx);
-
-                const now = Date.now();
-                const expiresAt = new Date(now + REQUEST_TTL_DAYS * 24 * 60 * 60 * 1000);
-
-                const existingPending = await tx.contactLinkRequest.findFirst({
-                    where: {
-                        requesterWorkspaceId: workspaceId,
-                        recipientEmail: normalized,
-                        status: ContactLinkRequestStatus.PENDING,
-                    },
-                });
-
-                let request;
-                if (existingPending) {
-                    if (existingPending.expiresAt.getTime() >= now) {
-                        throw new ConflictError('You already have a pending request to this address');
-                    }
-                    // Renew an expired PENDING request in place so an expired invite
-                    // never locks out the address permanently and any attached housing
-                    // tenancies stay connected to the renewed request.
-                    await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${existingPending.id}::uuid FOR UPDATE`;
-                    request = await tx.contactLinkRequest.update({
-                        where: { id: existingPending.id },
-                        data: {
-                            requesterUserId,
-                            requestedType: dto.requestedType as ContactType,
-                            requesterContactId: targetContact?.id ?? null,
-                            recipientUserId: recipient?.id ?? null,
-                            message: dto.message ?? null,
-                            source: null,
-                            expiresAt,
-                        },
+                    // An invite does not require an account. Someone who has never heard
+                    // of the app is exactly who this reaches: the request is filed against
+                    // their address, emailed to them, and waits. Signing up later is what
+                    // hands it to them to accept or decline, like any other.
+                    const recipient = await tx.user.findUnique({
+                        where: { email: normalized },
+                        select: { id: true, firstName: true, isActive: true },
                     });
-                } else {
-                    request = await tx.contactLinkRequest.create({
-                        data: {
-                            requesterUserId,
+
+                    // A deactivated account is a dead end — the address cannot be invited
+                    // to sign up either, because it is already taken.
+                    if (recipient && !recipient.isActive) {
+                        throw new NotFoundError('No active user found with that email');
+                    }
+
+                    // Their own address. Checked here and not only in the UI: a request to
+                    // yourself could never be accepted (the workspace pair would be the
+                    // same person's, and a link needs two distinct workspaces), so it
+                    // would sit pending forever rather than fail honestly.
+                    if (recipient && recipient.id === requesterUserId) {
+                        throw new AppError(
+                            'That is your own account. You cannot invite yourself as a contact.',
+                            400,
+                            'SELF_REQUEST',
+                        );
+                    }
+
+                    if (recipient) {
+                        const existingLink = await findLinkedContactForRecipient(
+                            tx,
+                            workspaceId,
+                            recipient.id,
+                        );
+                        if (existingLink) {
+                            throw new ConflictError('You are already connected to this person');
+                        }
+                    }
+
+                    // Resolve what this connection should attach to, so an org that was
+                    // already recorded by hand keeps its entries and invoices rather than
+                    // gaining a second row beside them (never matching STAFF rows).
+                    const targetContact = dto.contactId
+                        ? await this.assertLinkableContact(workspaceId, dto.contactId, tx)
+                        : await this.findContactByEmail(workspaceId, normalized, tx);
+
+                    const now = Date.now();
+                    const expiresAt = new Date(now + REQUEST_TTL_DAYS * 24 * 60 * 60 * 1000);
+
+                    const existingPending = await tx.contactLinkRequest.findFirst({
+                        where: {
                             requesterWorkspaceId: workspaceId,
-                            requestedType: dto.requestedType as ContactType,
-                            requesterContactId: targetContact?.id ?? null,
                             recipientEmail: normalized,
-                            recipientUserId: recipient?.id ?? null,
-                            message: dto.message,
-                            expiresAt,
+                            status: ContactLinkRequestStatus.PENDING,
                         },
                     });
-                }
 
-                const workspace = await tx.workspace.findUniqueOrThrow({
-                    where: { id: workspaceId },
-                    select: { name: true, profile: { select: { displayName: true } } },
-                });
-                const senderName = workspace.profile?.displayName || workspace.name;
+                    let request;
+                    if (existingPending) {
+                        if (existingPending.expiresAt.getTime() >= now) {
+                            throw new ConflictError(
+                                'You already have a pending request to this address',
+                            );
+                        }
+                        // Renew an expired PENDING request in place so an expired invite
+                        // never locks out the address permanently and any attached housing
+                        // tenancies stay connected to the renewed request.
+                        await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${existingPending.id}::uuid FOR UPDATE`;
+                        request = await tx.contactLinkRequest.update({
+                            where: { id: existingPending.id },
+                            data: {
+                                requesterUserId,
+                                requestedType: dto.requestedType as ContactType,
+                                requesterContactId: targetContact?.id ?? null,
+                                recipientUserId: recipient?.id ?? null,
+                                message: dto.message ?? null,
+                                source: null,
+                                expiresAt,
+                            },
+                        });
+                    } else {
+                        request = await tx.contactLinkRequest.create({
+                            data: {
+                                requesterUserId,
+                                requesterWorkspaceId: workspaceId,
+                                requestedType: dto.requestedType as ContactType,
+                                requesterContactId: targetContact?.id ?? null,
+                                recipientEmail: normalized,
+                                recipientUserId: recipient?.id ?? null,
+                                message: dto.message,
+                                expiresAt,
+                            },
+                        });
+                    }
 
-                await tx.auditLog.create({
-                    data: {
-                        userId: requesterUserId,
-                        workspaceId,
-                        action: AuditAction.CONTACT_LINK_REQUESTED,
-                        resource: 'contact_link_request',
-                        resourceId: request.id,
-                        details: {
-                            recipientEmail: normalized,
-                            recipientUserId: recipient?.id ?? null,
-                            requestedType: dto.requestedType,
-                        } as any,
-                    },
-                });
+                    const workspace = await tx.workspace.findUniqueOrThrow({
+                        where: { id: workspaceId },
+                        select: { name: true, profile: { select: { displayName: true } } },
+                    });
+                    const senderName = workspace.profile?.displayName || workspace.name;
 
-                return { request, senderName, recipient };
-            },
-            { label: 'contact-link-create' },
-        );
+                    await tx.auditLog.create({
+                        data: {
+                            userId: requesterUserId,
+                            workspaceId,
+                            action: AuditAction.CONTACT_LINK_REQUESTED,
+                            resource: 'contact_link_request',
+                            resourceId: request.id,
+                            details: {
+                                recipientEmail: normalized,
+                                recipientUserId: recipient?.id ?? null,
+                                requestedType: dto.requestedType,
+                            } as any,
+                        },
+                    });
+
+                    const recipientNotificationWorkspaceId = recipient
+                        ? await resolveRecipientNotificationWorkspaceId(tx, recipient.id)
+                        : null;
+
+                    return { request, senderName, recipient, recipientNotificationWorkspaceId };
+                },
+                { label: 'contact-link-create' },
+            );
 
         if (!recipient) {
             // Nothing to notify in-app — they have no account to notify into.
@@ -346,22 +362,27 @@ export class ContactLinksService {
                     expiresAt: request.expiresAt,
                     expiryDays: REQUEST_TTL_DAYS,
                 }),
-            }).catch((err) => logger.error('Failed to send contact invite email', { to: normalized, err }));
+            }).catch((err) =>
+                logger.error('Failed to send contact invite email', { to: normalized, err }),
+            );
 
             return request;
         }
 
-        this.notify({
-            userId: recipient.id,
-            workspaceId,
-            type: NotificationType.CONTACT_LINK_RECEIVED,
-            title: `${senderName} wants to connect`,
-            body: dto.message?.trim()
-                ? dto.message.trim()
-                : `${senderName} would like to add you as a contact and share their business details.`,
-            entityType: NotificationEntityType.CONTACT_LINK_REQUEST,
-            entityId: request.id,
-        });
+        if (recipientNotificationWorkspaceId) {
+            this.notify({
+                userId: recipient.id,
+                workspaceId: recipientNotificationWorkspaceId,
+                type: NotificationType.CONTACT_LINK_RECEIVED,
+                title: `${senderName} wants to connect`,
+                body: dto.message?.trim()
+                    ? dto.message.trim()
+                    : `${senderName} would like to add you as a contact and share their business details.`,
+                entityType: NotificationEntityType.CONTACT_LINK_REQUEST,
+                entityId: request.id,
+                groupKey: `contact-link-invite:${request.id}`,
+            });
+        }
 
         return request;
     }
@@ -381,7 +402,9 @@ export class ContactLinksService {
                 await lockContactLinkEmail(tx, workspaceId, meta.recipientEmail);
                 await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${requestId}::uuid FOR UPDATE`;
 
-                const request = await tx.contactLinkRequest.findUnique({ where: { id: requestId } });
+                const request = await tx.contactLinkRequest.findUnique({
+                    where: { id: requestId },
+                });
                 if (!request || request.requesterWorkspaceId !== workspaceId) {
                     throw new NotFoundError('Contact request');
                 }
@@ -439,6 +462,7 @@ export class ContactLinksService {
             this.prisma.contactLinkRequest.findMany({
                 where: {
                     recipientUserId: userId,
+                    requesterWorkspace: { isActive: true },
                     status: query.status
                         ? (query.status as ContactLinkRequestStatus)
                         : ContactLinkRequestStatus.PENDING,
@@ -453,8 +477,13 @@ export class ContactLinksService {
                             type: true,
                             profile: {
                                 select: {
-                                    displayName: true, legalName: true, email: true, phone: true,
-                                    website: true, city: true, country: true,
+                                    displayName: true,
+                                    legalName: true,
+                                    email: true,
+                                    phone: true,
+                                    website: true,
+                                    city: true,
+                                    country: true,
                                 },
                             },
                         },
@@ -463,15 +492,41 @@ export class ContactLinksService {
                     housingTenancies: {
                         where: {
                             status: 'ACTIVE',
-                            OR: [{ invitationStatus: null }, { invitationStatus: { not: 'ACCEPTED' } }],
+                            workspace: { isActive: true },
+                            OR: [
+                                { invitationStatus: null },
+                                { invitationStatus: { not: 'ACCEPTED' } },
+                            ],
                         },
+                        orderBy: { id: 'asc' },
                         select: {
                             id: true,
                             tenantName: true,
+                            monthlyRent: true,
+                            firstPeriodAmount: true,
+                            finalPeriodAmount: true,
+                            currency: true,
+                            startDate: true,
+                            endDate: true,
+                            dueDay: true,
+                            version: true,
+                            periods: {
+                                where: { cancelledAt: null },
+                                orderBy: { startDate: 'asc' },
+                                select: {
+                                    id: true,
+                                    startDate: true,
+                                    endDate: true,
+                                    dueDate: true,
+                                    amount: true,
+                                    adjustmentReason: true,
+                                    version: true,
+                                },
+                            },
                             unit: {
                                 select: {
                                     name: true,
-                                    property: { select: { name: true } },
+                                    property: { select: { name: true, address: true } },
                                 },
                             },
                         },
@@ -480,8 +535,53 @@ export class ContactLinksService {
             }),
             isGloballyWithdrawn('HOUSING', userId, this.prisma),
         ]);
-        if (!housingWithdrawn) return rows;
-        return rows.map((row) => ({ ...row, housingTenancies: [] }));
+        return rows.map((row) => {
+            if (housingWithdrawn) return { ...row, housingTenancies: [] };
+            return {
+                ...row,
+                housingTenancies: row.housingTenancies.map(({ periods, ...t }) => {
+                    const firstScheduled = periods[0];
+                    const effectiveFirstAmount = firstScheduled
+                        ? !firstScheduled.amount.equals(t.monthlyRent)
+                            ? firstScheduled.amount
+                            : null
+                        : t.firstPeriodAmount && !t.firstPeriodAmount.equals(t.monthlyRent)
+                          ? t.firstPeriodAmount
+                          : null;
+                    const finalScheduled = t.endDate
+                        ? periods.find((p) => p.endDate.getTime() === t.endDate!.getTime())
+                        : undefined;
+                    const effectiveFinalAmount = finalScheduled
+                        ? !finalScheduled.amount.equals(t.monthlyRent)
+                            ? finalScheduled.amount
+                            : null
+                        : t.finalPeriodAmount && !t.finalPeriodAmount.equals(t.monthlyRent)
+                          ? t.finalPeriodAmount
+                          : null;
+                    const customPeriods = periods
+                        .filter(
+                            (p) =>
+                                !p.amount.equals(t.monthlyRent) ||
+                                Boolean(p.adjustmentReason) ||
+                                p.version > 1,
+                        )
+                        .map((p) => ({
+                            id: p.id,
+                            startDate: p.startDate,
+                            endDate: p.endDate,
+                            dueDate: p.dueDate,
+                            amount: p.amount.toString(),
+                            adjustmentReason: p.adjustmentReason,
+                        }));
+                    return {
+                        ...t,
+                        firstPeriodAmount: effectiveFirstAmount,
+                        finalPeriodAmount: effectiveFinalAmount,
+                        customPeriods,
+                    };
+                }),
+            };
+        });
     }
 
     async getOutgoing(workspaceId: string, query: ContactLinkRequestQueryDto) {
@@ -492,7 +592,9 @@ export class ContactLinksService {
             },
             orderBy: { createdAt: 'desc' },
             include: {
-                recipientUser: { select: { id: true, firstName: true, lastName: true, email: true } },
+                recipientUser: {
+                    select: { id: true, firstName: true, lastName: true, email: true },
+                },
             },
         });
     }
@@ -514,7 +616,9 @@ export class ContactLinksService {
                 await lockContactLinkEmail(tx, meta.requesterWorkspaceId, meta.recipientEmail);
                 await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${requestId}::uuid FOR UPDATE`;
 
-                const request = await tx.contactLinkRequest.findUnique({ where: { id: requestId } });
+                const request = await tx.contactLinkRequest.findUnique({
+                    where: { id: requestId },
+                });
                 if (!request) throw new NotFoundError('Contact request');
                 if (request.recipientUserId !== userId) {
                     throw new AuthorizationError('Only the recipient can respond to this request');
@@ -529,35 +633,114 @@ export class ContactLinksService {
                 if (request.expiresAt.getTime() < Date.now()) {
                     throw new AppError('This request has expired', 400, 'REQUEST_EXPIRED');
                 }
-                if (request.requesterWorkspaceId === dto.workspaceId) {
-                    throw new AppError('Choose a different workspace from the requester\'s', 400, 'SAME_WORKSPACE');
+
+                // Refuse connecting to a deactivated/deleted requester workspace.
+                const requesterWorkspace = await tx.workspace.findUnique({
+                    where: { id: request.requesterWorkspaceId },
+                    select: { id: true, isActive: true },
+                });
+                if (!requesterWorkspace || !requesterWorkspace.isActive) {
+                    throw new AppError(
+                        'This workspace is no longer active',
+                        400,
+                        'WORKSPACE_INACTIVE',
+                    );
                 }
 
-                await this.assertCanShareWorkspace(tx, dto.workspaceId, userId);
-
                 // Lock any housing tenancies referencing this request in deterministic id order
-                // before touching contacts or claiming the request.
+                // before resolving defaults, touching contacts, or claiming the request.
                 await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE pending_contact_link_request_id = ${request.id}::uuid ORDER BY id ASC FOR UPDATE`;
 
                 const pendingTenancies = await tx.housingTenancy.findMany({
                     where: {
                         workspaceId: request.requesterWorkspaceId,
+                        workspace: { isActive: true },
                         pendingContactLinkRequestId: request.id,
                         status: 'ACTIVE',
                         OR: [{ invitationStatus: null }, { invitationStatus: { not: 'ACCEPTED' } }],
                     },
                     orderBy: { id: 'asc' },
                     include: {
+                        workspace: { select: { ownerId: true } },
                         unit: { include: { property: { select: propertySelect } } },
                     },
                 });
+
+                const isHousingRequest =
+                    request.source === 'HOUSING' || pendingTenancies.length > 0;
+
+                // Validate explicit one-step tenancy acceptances BEFORE claiming
+                // the contact request so any version mismatch or rollback leaves
+                // the request open for the tenant to refresh and review.
+                const requestedAccepts = new Map<string, number>();
+                for (const item of dto.acceptTenancies ?? []) {
+                    const existingVersion = requestedAccepts.get(item.id);
+                    if (existingVersion !== undefined && existingVersion !== item.expectedVersion) {
+                        throw new AppError(
+                            'Conflicting versions provided for the same tenancy',
+                            400,
+                            'VALIDATION_ERROR',
+                        );
+                    }
+                    requestedAccepts.set(item.id, item.expectedVersion);
+                }
+                if (requestedAccepts.size > 0) {
+                    await assertNotGloballyWithdrawn('HOUSING', userId, tx);
+                    const pendingById = new Map(pendingTenancies.map((t) => [t.id, t]));
+                    for (const [tenancyId, expectedVersion] of requestedAccepts.entries()) {
+                        const target = pendingById.get(tenancyId);
+                        if (!target || target.version !== expectedVersion) {
+                            throw new AppError(
+                                'The tenancy terms changed. Refresh and review the latest details before accepting.',
+                                409,
+                                'TENANCY_CHANGED',
+                            );
+                        }
+                    }
+                }
+
+                // Resolve target workspace: housing-sourced requests default to
+                // the recipient's active Personal workspace when workspaceId is
+                // omitted; ordinary contact requests still require an explicit choice.
+                let targetWorkspaceId = dto.workspaceId;
+                if (!targetWorkspaceId) {
+                    if (!isHousingRequest) {
+                        throw new AppError(
+                            'Choose which workspace to share',
+                            400,
+                            'VALIDATION_ERROR',
+                        );
+                    }
+                    const personalWorkspace = await tx.workspace.findFirst({
+                        where: { ownerId: userId, type: 'PERSONAL', isActive: true },
+                        select: { id: true },
+                    });
+                    if (!personalWorkspace) {
+                        throw new AppError(
+                            'Choose which workspace to share',
+                            400,
+                            'PERSONAL_WORKSPACE_REQUIRED',
+                        );
+                    }
+                    targetWorkspaceId = personalWorkspace.id;
+                }
+
+                if (request.requesterWorkspaceId === targetWorkspaceId) {
+                    throw new AppError(
+                        "Choose a different workspace from the requester's",
+                        400,
+                        'SAME_WORKSPACE',
+                    );
+                }
+
+                await this.assertCanShareWorkspace(tx, targetWorkspaceId, userId);
 
                 // If this business workspace is already connected to the requester
                 // through a different signatory, accepting a tenancy with it would
                 // route tenancy access and rent receipts to that other person.
                 // Ask the tenant to accept with their personal workspace instead
                 // (before claiming, so the request stays open to retry immediately).
-                const pair = canonicalPair(request.requesterWorkspaceId, dto.workspaceId);
+                const pair = canonicalPair(request.requesterWorkspaceId, targetWorkspaceId);
                 const existingLink = await tx.contactLink.findUnique({
                     where: { workspaceAId_workspaceBId: pair },
                     include: { request: true },
@@ -586,27 +769,37 @@ export class ContactLinksService {
                 // filling in a form; the gate below is left in place for the case
                 // where even that is not enough (an owner with no usable email, or
                 // details someone deliberately cleared).
-                const profile = await ensureWorkspaceProfile(tx, dto.workspaceId);
+                const profile = await ensureWorkspaceProfile(tx, targetWorkspaceId);
 
                 const completeness = checkProfileCompleteness(profile);
                 if (!completeness.isComplete) {
-                    throw new WorkspaceProfileIncompleteError(dto.workspaceId, completeness.missing);
+                    throw new WorkspaceProfileIncompleteError(
+                        targetWorkspaceId,
+                        completeness.missing,
+                    );
                 }
 
                 // Same treatment for the requester, so the mirror contact created
                 // on the accepter's side is not left blank just because the
                 // requester's workspace predates profiles.
-                const requesterProfile = await ensureWorkspaceProfile(tx, request.requesterWorkspaceId);
+                const requesterProfile = await ensureWorkspaceProfile(
+                    tx,
+                    request.requesterWorkspaceId,
+                );
 
-                const recipientType = (dto.type as ContactType | undefined)
-                    ?? inverseContactType(request.requestedType);
+                const explicitType = dto.type as ContactType | undefined;
+                const recipientType =
+                    explicitType ??
+                    (isHousingRequest
+                        ? ContactType.PERSONAL
+                        : inverseContactType(request.requestedType));
 
                 // Claim the request BEFORE building anything on it.
                 const claimed = await tx.contactLinkRequest.updateMany({
                     where: { id: request.id, status: ContactLinkRequestStatus.PENDING },
                     data: {
                         status: ContactLinkRequestStatus.ACCEPTED,
-                        recipientWorkspaceId: dto.workspaceId,
+                        recipientWorkspaceId: targetWorkspaceId,
                         recipientType,
                         respondedAt: new Date(),
                     },
@@ -630,22 +823,29 @@ export class ContactLinksService {
                     },
                 });
 
-                // Requester's side: their record of the accepter.
+                // Requester's side: their record of the accepter. For housing-sourced
+                // invites the landlord did not choose requestedType manually, so keep
+                // any existing contact's saved type (e.g. VENDOR) intact.
                 const requesterContact = await this.upsertLinkedContact(tx, {
                     workspaceId: request.requesterWorkspaceId,
-                    linkedWorkspaceId: dto.workspaceId,
+                    linkedWorkspaceId: targetWorkspaceId,
                     linkId: link.id,
                     type: request.requestedType,
+                    preserveExistingType: request.source === 'HOUSING',
                     preferredContactId: request.requesterContactId,
                     profile,
                 });
 
-                // Accepter's side: the mirror, defaulting to the inverse role.
+                // Accepter's side: the mirror, defaulting to PERSONAL for housing
+                // or the inverse role for ordinary requests — while preserving an
+                // existing contact's saved type (e.g. CUSTOMER for invoicing) when
+                // the recipient did not explicitly override it.
                 const recipientContact = await this.upsertLinkedContact(tx, {
-                    workspaceId: dto.workspaceId,
+                    workspaceId: targetWorkspaceId,
                     linkedWorkspaceId: request.requesterWorkspaceId,
                     linkId: link.id,
                     type: recipientType,
+                    preserveExistingType: explicitType === undefined,
                     preferredContactId: null,
                     profile: requesterProfile,
                 });
@@ -654,11 +854,14 @@ export class ContactLinksService {
                     data: [
                         {
                             userId,
-                            workspaceId: dto.workspaceId,
+                            workspaceId: targetWorkspaceId,
                             action: AuditAction.CONTACT_LINK_ACCEPTED,
                             resource: 'contact_link',
                             resourceId: link.id,
-                            details: { requestId: request.id, contactId: recipientContact.id } as any,
+                            details: {
+                                requestId: request.id,
+                                contactId: recipientContact.id,
+                            } as any,
                         },
                         {
                             userId,
@@ -666,7 +869,10 @@ export class ContactLinksService {
                             action: AuditAction.CONTACT_LINK_ACCEPTED,
                             resource: 'contact_link',
                             resourceId: link.id,
-                            details: { requestId: request.id, contactId: requesterContact.id } as any,
+                            details: {
+                                requestId: request.id,
+                                contactId: requesterContact.id,
+                            } as any,
                         },
                     ],
                 });
@@ -693,7 +899,16 @@ export class ContactLinksService {
                     entityId: request.id,
                 });
 
-                const linkedTenancies: Array<{ id: string; propertyName: string; unitName: string }> = [];
+                const linkedTenancies: Array<{
+                    id: string;
+                    propertyName: string;
+                    unitName: string;
+                }> = [];
+                const acceptedTenancies: Array<{
+                    id: string;
+                    propertyName: string;
+                    unitName: string;
+                }> = [];
                 if (pendingTenancies.length > 0) {
                     const resolvedRecipient = await entryRecipient(
                         tx,
@@ -710,12 +925,13 @@ export class ContactLinksService {
                 }
 
                 for (const tenancy of pendingTenancies) {
+                    const acceptNow = !housingWithdrawn && requestedAccepts.has(tenancy.id);
                     const updatedTenancy = await tx.housingTenancy.update({
                         where: { id: tenancy.id },
                         data: {
                             contactId: requesterContact.id,
                             tenantUserId: userId,
-                            invitationStatus: 'PENDING',
+                            invitationStatus: acceptNow ? 'ACCEPTED' : 'PENDING',
                             pendingContactLinkRequestId: null,
                             version: { increment: 1 },
                         },
@@ -734,11 +950,43 @@ export class ContactLinksService {
                             } as any,
                         },
                     });
-                    // Hold tenancy email, in-app notification, and UI CTA while
-                    // Housing is rolled back / hidden platform-wide so we never
-                    // send users into a blocked page. The landlord notification
-                    // above instructs them to resend once Housing returns.
-                    if (!housingWithdrawn) {
+                    if (acceptNow) {
+                        await tx.auditLog.create({
+                            data: {
+                                userId,
+                                workspaceId: request.requesterWorkspaceId,
+                                action: 'HOUSING_INVITATION_DECIDED',
+                                resource: 'housing',
+                                resourceId: tenancy.id,
+                                details: {
+                                    accept: true,
+                                    viaContactLinkRequestId: request.id,
+                                } as any,
+                            },
+                        });
+                        await rentalNotify(
+                            tx,
+                            tenancy.workspace.ownerId,
+                            {
+                                type: 'HOUSING_UPDATED',
+                                entityType: 'HOUSING_TENANCY',
+                                entityId: tenancy.id,
+                                title: 'Tenant accepted invitation',
+                                body: `${tenancy.tenantName} responded to the tenancy for ${housingLabel(tenancy.unit)}.`,
+                                groupKey: `tenancy:${tenancy.id}:decision:${updatedTenancy.version}`,
+                            },
+                            request.requesterWorkspaceId,
+                        );
+                        acceptedTenancies.push({
+                            id: tenancy.id,
+                            propertyName: tenancy.unit.property.name,
+                            unitName: tenancy.unit.name,
+                        });
+                    } else if (!housingWithdrawn) {
+                        // Hold tenancy email, in-app notification, and UI CTA while
+                        // Housing is rolled back / hidden platform-wide so we never
+                        // send users into a blocked page. The landlord notification
+                        // above instructs them to resend once Housing returns.
                         await rentalNotify(tx, userId, {
                             type: 'HOUSING_INVITATION',
                             entityType: 'HOUSING_TENANCY',
@@ -766,6 +1014,7 @@ export class ContactLinksService {
                     requesterContact,
                     recipientContact,
                     linkedTenancies,
+                    acceptedTenancies,
                     senderName: requesterProfile.displayName,
                     queued,
                 };
@@ -796,7 +1045,10 @@ export class ContactLinksService {
                             reviewUrl: `${appUrl}/rental-notices/${t.id}`,
                         }),
                     }).catch((err) =>
-                        logger.error('Failed to send bridged tenancy email', { tenancyId: t.id, err }),
+                        logger.error('Failed to send bridged tenancy email', {
+                            tenancyId: t.id,
+                            err,
+                        }),
                     );
                 }
             }
@@ -807,6 +1059,7 @@ export class ContactLinksService {
             requesterContact: result.requesterContact,
             recipientContact: result.recipientContact,
             linkedTenancies: result.linkedTenancies,
+            acceptedTenancies: result.acceptedTenancies,
         };
     }
 
@@ -823,7 +1076,9 @@ export class ContactLinksService {
                 await lockContactLinkEmail(tx, meta.requesterWorkspaceId, meta.recipientEmail);
                 await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${requestId}::uuid FOR UPDATE`;
 
-                const request = await tx.contactLinkRequest.findUnique({ where: { id: requestId } });
+                const request = await tx.contactLinkRequest.findUnique({
+                    where: { id: requestId },
+                });
                 if (!request) throw new NotFoundError('Contact request');
                 if (request.recipientUserId !== userId) {
                     throw new AuthorizationError('Only the recipient can respond to this request');
@@ -955,7 +1210,10 @@ export class ContactLinksService {
             }
 
             const linkId = contact.contactLinkId;
-            const connectedContacts = await tx.contact.findMany({ where: { contactLinkId: linkId }, select: { id: true } });
+            const connectedContacts = await tx.contact.findMany({
+                where: { contactLinkId: linkId },
+                select: { id: true },
+            });
 
             await tx.contactLink.update({
                 where: { id: linkId },
@@ -977,8 +1235,15 @@ export class ContactLinksService {
             });
 
             await tx.sharedEntry.updateMany({
-                where: { sourceContactId: { in: connectedContacts.map(c => c.id) }, status: 'PENDING' },
-                data: { status: 'CANCELLED', respondedAt: new Date(), responseReason: 'The contact connection was disconnected.' },
+                where: {
+                    sourceContactId: { in: connectedContacts.map((c) => c.id) },
+                    status: 'PENDING',
+                },
+                data: {
+                    status: 'CANCELLED',
+                    respondedAt: new Date(),
+                    responseReason: 'The contact connection was disconnected.',
+                },
             });
 
             await tx.auditLog.create({
@@ -1029,11 +1294,20 @@ export class ContactLinksService {
             linkedWorkspaceId: string;
             linkId: string;
             type: ContactType;
+            preserveExistingType?: boolean;
             preferredContactId: string | null;
             profile: ProfileLike | null;
         },
     ) {
-        const { workspaceId, linkedWorkspaceId, linkId, type, preferredContactId, profile } = params;
+        const {
+            workspaceId,
+            linkedWorkspaceId,
+            linkId,
+            type,
+            preserveExistingType = false,
+            preferredContactId,
+            profile,
+        } = params;
 
         // Already connected to this workspace: that row wins, whatever else
         // was suggested. The unique index guarantees there is at most one.
@@ -1086,9 +1360,16 @@ export class ContactLinksService {
             });
         } else {
             // Reactivate if this workspace's existing linked contact had been soft-deleted.
+            // Keep its existing type unless the caller explicitly chose one so an
+            // existing Customer/Vendor contact isn't silently downgraded to Personal.
             contact = await tx.contact.update({
                 where: { id: contact.id },
-                data: { linkedWorkspaceId, contactLinkId: linkId, type, isActive: true },
+                data: {
+                    linkedWorkspaceId,
+                    contactLinkId: linkId,
+                    ...(preserveExistingType ? {} : { type }),
+                    isActive: true,
+                },
             });
         }
 
@@ -1120,7 +1401,12 @@ export class ContactLinksService {
         if (!membership) {
             throw new AuthorizationError('You are not a member of that workspace');
         }
-        if (!hasWorkspacePermission(membership.role as WorkspaceRole, WorkspacePermission.MANAGE_REFERENCE_DATA)) {
+        if (
+            !hasWorkspacePermission(
+                membership.role as WorkspaceRole,
+                WorkspacePermission.MANAGE_REFERENCE_DATA,
+            )
+        ) {
             throw new AuthorizationError('You cannot share contact details for that workspace');
         }
     }
@@ -1135,7 +1421,11 @@ export class ContactLinksService {
         });
         if (!contact) throw new NotFoundError('Contact');
         if (contact.type === ContactType.STAFF) {
-            throw new AppError('Staff contacts cannot be linked as external contacts', 400, 'INVALID_CONTACT');
+            throw new AppError(
+                'Staff contacts cannot be linked as external contacts',
+                400,
+                'INVALID_CONTACT',
+            );
         }
         if (contact.contactLinkId) {
             throw new ConflictError('That contact is already connected to another workspace');
@@ -1248,7 +1538,9 @@ async function applyProfileToContact(
                 where: { contactId: contact.id },
                 data: {
                     taxId: existing.taxId ?? profile.taxId,
-                    billingAddress: (existing.billingAddress ?? billingAddress ?? Prisma.DbNull) as Prisma.InputJsonValue,
+                    billingAddress: (existing.billingAddress ??
+                        billingAddress ??
+                        Prisma.DbNull) as Prisma.InputJsonValue,
                 },
             });
         }

@@ -29,10 +29,31 @@ export const createContactLinkRequestSchema = z.object({
 });
 
 export const acceptContactLinkRequestSchema = z.object({
-    /** Which of the recipient's workspaces answers — personal or a business. */
-    workspaceId: z.string().uuid('Choose which workspace to share'),
-    /** Overrides the inverted default if they classify the relationship differently. */
+    /**
+     * Which of the recipient's workspaces answers — personal or a business.
+     * Optional for housing-sourced requests (defaults to the recipient's active
+     * Personal workspace); required for ordinary contact requests.
+     */
+    workspaceId: z.string().uuid('Choose which workspace to share').optional(),
+    /**
+     * Overrides the default contact type on the recipient's side (PERSONAL for
+     * housing-sourced requests; inverse of requestedType for ordinary requests).
+     */
     type: z.enum(['CUSTOMER', 'VENDOR', 'PERSONAL']).optional(),
+    /**
+     * Optional list of attached housing tenancies to accept atomically in the
+     * same transaction, guarded by each tenancy's `expectedVersion` so modified
+     * or unseen terms are never blindly accepted.
+     */
+    acceptTenancies: z
+        .array(
+            z.object({
+                id: z.string().uuid(),
+                expectedVersion: z.number().int().min(1),
+            }),
+        )
+        .max(50)
+        .optional(),
 });
 
 export const declineContactLinkRequestSchema = z.object({

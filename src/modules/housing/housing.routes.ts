@@ -289,12 +289,14 @@ tenant.get(
 tenant.post(
     '/tenancies/:id/accept',
     ids('id'),
-    handle((r) => service.respond(param(r, 'id'), r.user.userId, true)),
+    validate(dto.respondTenancySchema),
+    handle((r) => service.respond(param(r, 'id'), r.user.userId, true, r.body?.expectedVersion)),
 );
 tenant.post(
     '/tenancies/:id/decline',
     ids('id'),
-    handle((r) => service.respond(param(r, 'id'), r.user.userId, false)),
+    validate(dto.respondTenancySchema),
+    handle((r) => service.respond(param(r, 'id'), r.user.userId, false, r.body?.expectedVersion)),
 );
 tenant.get(
     '/tenancies/:id/photos/:photoId',

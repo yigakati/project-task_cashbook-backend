@@ -3,11 +3,11 @@ import { PrismaClient } from '@prisma/client';
 import { UsersRepository } from './users.repository';
 import { AppError, NotFoundError } from '../../core/errors/AppError';
 import { UpdateProfileDto } from './users.dto';
+import { isPlatformSettingEnabled, PLATFORM_SETTINGS } from '../platform/platform-settings.service';
 import {
-    isPlatformSettingEnabled,
-    PLATFORM_SETTINGS,
-} from '../platform/platform-settings.service';
-import { FeatureResolverService, withdrawalChain } from '../../core/features/feature-resolver.service';
+    FeatureResolverService,
+    withdrawalChain,
+} from '../../core/features/feature-resolver.service';
 import {
     type FeatureKeyId,
     type FeatureLifecycleId,
@@ -21,6 +21,8 @@ import {
  */
 export interface UserPortals {
     hasTenancies: boolean;
+    /** Pending tenancy invitations + pending incoming housing contact requests. */
+    pendingTenancyInvites: number;
     /** Always false until WORKFORCE_HR ships its documents. */
     hasWorkDocuments: boolean;
     pendingSharedEntries: number;
@@ -29,8 +31,10 @@ export interface UserPortals {
     activeOrPendingBorrowedRentals: number;
 }
 
+type GatedPortalKey = Exclude<keyof UserPortals, 'pendingTenancyInvites'>;
+
 /** Which feature each portal answers to, for the superadmin preview map. */
-const PORTAL_FEATURES: Record<keyof UserPortals, FeatureKeyId> = {
+const PORTAL_FEATURES: Record<GatedPortalKey, FeatureKeyId> = {
     hasTenancies: 'HOUSING',
     hasWorkDocuments: 'WORKFORCE_HR',
     pendingSharedEntries: 'CASHBOOKS.SHARED_ENTRIES',
@@ -61,7 +65,7 @@ export class UsersService {
         private usersRepository: UsersRepository,
         @inject('PrismaClient') private prisma: PrismaClient,
         private featureResolver: FeatureResolverService,
-    ) { }
+    ) {}
 
     async getProfile(userId: string) {
         const user = await this.usersRepository.findById(userId);
@@ -107,7 +111,8 @@ export class UsersService {
             // Inventory.
             let strongest: FeatureLifecycleId = 'PUBLISHED';
             for (const key of withdrawalChain(feature)) {
-                const lifecycle = platform.get(key)?.lifecycle ?? getFeatureDefinition(key).initialLifecycle;
+                const lifecycle =
+                    platform.get(key)?.lifecycle ?? getFeatureDefinition(key).initialLifecycle;
                 if (WITHDRAWAL_RANK[lifecycle] > WITHDRAWAL_RANK[strongest]) strongest = lifecycle;
             }
             if (strongest !== 'PUBLISHED') preview[portal] = strongest;
@@ -123,7 +128,8 @@ export class UsersService {
      */
     async getPortals(userId: string, isSuperAdmin = false): Promise<UserPortals> {
         const actor = { userId, isSuperAdmin };
-        const withdrawn = (key: FeatureKeyId) => this.featureResolver.isGloballyWithdrawn(key, actor);
+        const withdrawn = (key: FeatureKeyId) =>
+            this.featureResolver.isGloballyWithdrawn(key, actor);
         const [housingOff, sharedOff, peerOff, transfersOff, rentalsOff] = await Promise.all([
             withdrawn('HOUSING'),
             withdrawn('CASHBOOKS.SHARED_ENTRIES'),
@@ -133,69 +139,114 @@ export class UsersService {
         ]);
         const zero = Promise.resolve(0);
 
-        const [tenancy, pendingSharedEntries, pendingPeerLinks, pendingStockRequests, borrowedRentals] =
-            await Promise.all([
-                // Pending (invited), active or ended tenancies — not cancelled or declined ones.
-                housingOff
-                    ? Promise.resolve(null)
-                    : this.prisma.housingTenancy.findFirst({
-                          where: {
-                              tenantUserId: userId,
-                              // As /my-tenancies lists them: a deactivated
-                              // landlord workspace's tenancies are not shown.
-                              workspace: { isActive: true },
-                              status: { in: ['ACTIVE', 'ENDED'] },
-                              OR: [
-                                  { invitationStatus: null },
-                                  { invitationStatus: { in: ['PENDING', 'ACCEPTED'] } },
-                              ],
+        const [
+            tenancy,
+            pendingDirectTenancyInvites,
+            pendingContactTenancyInvites,
+            pendingSharedEntries,
+            pendingPeerLinks,
+            pendingStockRequests,
+            borrowedRentals,
+        ] = await Promise.all([
+            // Pending (invited), active or ended tenancies — not cancelled or declined ones.
+            housingOff
+                ? Promise.resolve(null)
+                : this.prisma.housingTenancy.findFirst({
+                      where: {
+                          tenantUserId: userId,
+                          // As /my-tenancies lists them: a deactivated
+                          // landlord workspace's tenancies are not shown.
+                          workspace: { isActive: true },
+                          status: { in: ['ACTIVE', 'ENDED'] },
+                          OR: [
+                              { invitationStatus: null },
+                              { invitationStatus: { in: ['PENDING', 'ACCEPTED'] } },
+                          ],
+                      },
+                      select: { id: true },
+                  }),
+            housingOff
+                ? zero
+                : this.prisma.housingTenancy.count({
+                      where: {
+                          tenantUserId: userId,
+                          workspace: { isActive: true },
+                          status: 'ACTIVE',
+                          invitationStatus: 'PENDING',
+                      },
+                  }),
+            // Unlinked tenants invited by email wait on a PENDING non-expired
+            // ContactLinkRequest attached to an active tenancy.
+            housingOff
+                ? zero
+                : this.prisma.housingTenancy.count({
+                      where: {
+                          workspace: { isActive: true },
+                          status: 'ACTIVE',
+                          OR: [
+                              { invitationStatus: null },
+                              { invitationStatus: { not: 'ACCEPTED' } },
+                          ],
+                          pendingContactLinkRequest: {
+                              recipientUserId: userId,
+                              status: 'PENDING',
+                              expiresAt: { gt: new Date() },
                           },
-                          select: { id: true },
-                      }),
-                sharedOff
-                    ? zero
-                    : this.prisma.sharedEntry.count({
-                          where: { recipientUserId: userId, status: 'PENDING' },
-                      }),
-                peerOff
-                    ? zero
-                    : this.prisma.peerLink.count({
-                          where: { counterpartyUserId: userId, status: 'PENDING' },
-                      }),
-                // Waiting on this user: a request they must answer as the
-                // vendor, or stock sent to them they must confirm receiving.
-                transfersOff
-                    ? zero
-                    : this.prisma.stockTransfer.count({
-                          where: {
-                              OR: [
-                                  { senderUserId: userId, status: 'PENDING' },
-                                  { recipientUserId: userId, status: 'SENT' },
-                              ],
-                          },
-                      }),
-                // Rentals of someone else's items: offered, or accepted and not yet returned.
-                rentalsOff
-                    ? zero
-                    : this.prisma.rentalAgreement.count({
-                          where: {
-                              borrowerUserId: userId,
-                              OR: [
-                                  { status: 'PENDING' },
-                                  {
-                                      status: 'ACCEPTED',
-                                      OR: [
-                                          { rentalId: null },
-                                          { rental: { status: { in: ['DRAFT', 'ACTIVE', 'OVERDUE'] } } },
-                                      ],
-                                  },
-                              ],
-                          },
-                      }),
-            ]);
+                      },
+                  }),
+            sharedOff
+                ? zero
+                : this.prisma.sharedEntry.count({
+                      where: { recipientUserId: userId, status: 'PENDING' },
+                  }),
+            peerOff
+                ? zero
+                : this.prisma.peerLink.count({
+                      where: { counterpartyUserId: userId, status: 'PENDING' },
+                  }),
+            // Waiting on this user: a request they must answer as the
+            // vendor, or stock sent to them they must confirm receiving.
+            transfersOff
+                ? zero
+                : this.prisma.stockTransfer.count({
+                      where: {
+                          OR: [
+                              { senderUserId: userId, status: 'PENDING' },
+                              { recipientUserId: userId, status: 'SENT' },
+                          ],
+                      },
+                  }),
+            // Rentals of someone else's items: offered, or accepted and not yet returned.
+            rentalsOff
+                ? zero
+                : this.prisma.rentalAgreement.count({
+                      where: {
+                          borrowerUserId: userId,
+                          OR: [
+                              { status: 'PENDING' },
+                              {
+                                  status: 'ACCEPTED',
+                                  OR: [
+                                      { rentalId: null },
+                                      {
+                                          rental: {
+                                              status: { in: ['DRAFT', 'ACTIVE', 'OVERDUE'] },
+                                          },
+                                      },
+                                  ],
+                              },
+                          ],
+                      },
+                  }),
+        ]);
+
+        const pendingTenancyInvites = housingOff
+            ? 0
+            : pendingDirectTenancyInvites + pendingContactTenancyInvites;
 
         return {
-            hasTenancies: tenancy !== null,
+            hasTenancies: !housingOff && (tenancy !== null || pendingContactTenancyInvites > 0),
+            pendingTenancyInvites,
             hasWorkDocuments: false,
             pendingSharedEntries,
             pendingPeerLinks,

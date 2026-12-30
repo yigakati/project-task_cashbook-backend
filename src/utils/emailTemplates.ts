@@ -250,13 +250,14 @@ export function invoiceEmailTemplate(params: {
                 <td style="padding: 10px 0; border-bottom: 1px solid #f3f4f6; color: #374151; font-size: 14px;">${i.name}</td>
                 <td style="padding: 10px 0; border-bottom: 1px solid #f3f4f6; color: #6b7280; font-size: 14px; text-align: center;">${i.quantity}</td>
                 <td style="padding: 10px 0; border-bottom: 1px solid #f3f4f6; color: #111827; font-size: 14px; text-align: right; font-weight: 600;">${currency} ${i.total}</td>
-            </tr>`
+            </tr>`,
         )
         .join('');
 
-    const moreItems = itemsSummary.length > 5
-        ? `<tr><td colspan="3" style="padding: 8px 0; color: #9ca3af; font-size: 13px;">+ ${itemsSummary.length - 5} more item(s) — see attached PDF</td></tr>`
-        : '';
+    const moreItems =
+        itemsSummary.length > 5
+            ? `<tr><td colspan="3" style="padding: 8px 0; color: #9ca3af; font-size: 13px;">+ ${itemsSummary.length - 5} more item(s) — see attached PDF</td></tr>`
+            : '';
 
     const notesBlock = notes
         ? `<div style="margin-top: 20px; padding: 14px 16px; background: #f9fafb; border-left: 3px solid #e5e7eb; border-radius: 4px;">
@@ -488,14 +489,18 @@ export function receiptEmailTemplate(params: {
                                             ${currency} ${amountPaid}
                                         </td>
                                     </tr>
-                                    ${remainingBal === null ? '' : `<tr>
+                                    ${
+                                        remainingBal === null
+                                            ? ''
+                                            : `<tr>
                                         <td style="padding: 12px 0; text-align: left; color: #64748b; font-size: 15px;">
                                             Remaining Balance
                                         </td>
                                         <td style="padding: 12px 0; text-align: right; color: #0f172a; font-size: 15px; font-weight: 600;">
                                             ${currency} ${remainingBal}
                                         </td>
-                                    </tr>`}
+                                    </tr>`
+                                    }
                                 </table>
                             </td>
                         </tr>
@@ -534,7 +539,6 @@ export function receiptEmailTemplate(params: {
     </body>
     </html>`;
 }
-
 
 /**
  * Inviting someone who has no account yet to become a contact.
@@ -590,7 +594,15 @@ export function housingTenantSignupEmailTemplate(params: {
     expiresAt?: Date;
     expiryDays?: number;
 }): string {
-    const { senderName, propertyName, unitName, message, signupUrl, expiresAt, expiryDays = 14 } = params;
+    const {
+        senderName,
+        propertyName,
+        unitName,
+        message,
+        signupUrl,
+        expiresAt,
+        expiryDays = 14,
+    } = params;
     const safeSender = escapeHtml(senderName);
     const safeProperty = escapeHtml(propertyName);
     const safeUnit = escapeHtml(unitName);
@@ -651,9 +663,11 @@ export function housingTenantConnectEmailTemplate(params: {
     const safeMessage = message ? escapeHtml(message) : null;
     const expiryNote = formatInviteExpirySentence(expiresAt, expiryDays, 'This request');
     const actionCopy = needsVerification
-        ? `Please verify your account email address first, then sign in to review and accept the connection request. Once accepted, your tenancy terms for <strong>${safeProperty} · ${safeUnit}</strong> will open automatically in <strong>My tenancies</strong>.`
-        : `Once you accept the contact request, your tenancy terms for <strong>${safeProperty} · ${safeUnit}</strong> will open automatically in <strong>My tenancies</strong> for your review.`;
-    const ctaLabel = needsVerification ? 'Verify your account &amp; review' : 'Review connection request';
+        ? `Please verify your account email address first, then sign in to <strong>My tenancies</strong> to review the terms and accept for <strong>${safeProperty} · ${safeUnit}</strong> in one step (also available under Settings → Contacts).`
+        : `Open <strong>My tenancies</strong> to review the rent and dates for <strong>${safeProperty} · ${safeUnit}</strong> and connect &amp; accept in one step (also available under Settings → Contacts).`;
+    const ctaLabel = needsVerification
+        ? 'Verify your account &amp; review'
+        : 'Review &amp; accept tenancy';
 
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
@@ -732,7 +746,12 @@ const button = (href: string, label: string) => `
         </div>`;
 
 const longDate = (date: Date) =>
-    date.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+    date.toLocaleDateString('en-GB', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+        timeZone: 'UTC',
+    });
 
 /** Sent to confirm a deletion asked for on the website, by someone not signed in. */
 export function accountDeletionVerifyEmailTemplate(params: {
@@ -740,12 +759,19 @@ export function accountDeletionVerifyEmailTemplate(params: {
     confirmUrl: string;
     expiresInHours: number;
 }): string {
-    return shell('Confirm your account deletion', [
-        para(`Hi ${escapeHtml(params.firstName)}, we received a request on our website to delete your <strong>${config.APP_NAME}</strong> account.`),
-        para('If it was you, confirm below. Nothing happens until you do.'),
-        button(params.confirmUrl, 'Confirm account deletion'),
-        small(`This link expires in ${params.expiresInHours} hours. If you didn't ask for this, ignore this email — your account is safe and nothing will change.`),
-    ].join(''));
+    return shell(
+        'Confirm your account deletion',
+        [
+            para(
+                `Hi ${escapeHtml(params.firstName)}, we received a request on our website to delete your <strong>${config.APP_NAME}</strong> account.`,
+            ),
+            para('If it was you, confirm below. Nothing happens until you do.'),
+            button(params.confirmUrl, 'Confirm account deletion'),
+            small(
+                `This link expires in ${params.expiresInHours} hours. If you didn't ask for this, ignore this email — your account is safe and nothing will change.`,
+            ),
+        ].join(''),
+    );
 }
 
 /** Sent the moment a deletion is scheduled, from any source. */
@@ -754,20 +780,34 @@ export function accountDeletionScheduledEmailTemplate(params: {
     scheduledFor: Date;
     signInUrl: string;
 }): string {
-    return shell('Your account is scheduled for deletion', [
-        para(`Hi ${escapeHtml(params.firstName)}, your <strong>${config.APP_NAME}</strong> account will be permanently deleted on <strong>${longDate(params.scheduledFor)}</strong>.`),
-        para('You have been signed out on every device. If you change your mind, sign in before that date and choose <strong>Cancel deletion</strong>.'),
-        button(params.signInUrl, 'Sign in to cancel'),
-        small('If you did not ask for this, sign in now, cancel the deletion and change your password.'),
-    ].join(''));
+    return shell(
+        'Your account is scheduled for deletion',
+        [
+            para(
+                `Hi ${escapeHtml(params.firstName)}, your <strong>${config.APP_NAME}</strong> account will be permanently deleted on <strong>${longDate(params.scheduledFor)}</strong>.`,
+            ),
+            para(
+                'You have been signed out on every device. If you change your mind, sign in before that date and choose <strong>Cancel deletion</strong>.',
+            ),
+            button(params.signInUrl, 'Sign in to cancel'),
+            small(
+                'If you did not ask for this, sign in now, cancel the deletion and change your password.',
+            ),
+        ].join(''),
+    );
 }
 
 /** Sent when the person or support cancels a pending deletion. */
 export function accountDeletionCancelledEmailTemplate(params: { firstName: string }): string {
-    return shell('Account deletion cancelled', [
-        para(`Hi ${escapeHtml(params.firstName)}, the deletion of your <strong>${config.APP_NAME}</strong> account has been cancelled. Your account and everything in it stay exactly as they were.`),
-        small('If you did not cancel this yourself, contact support.'),
-    ].join(''));
+    return shell(
+        'Account deletion cancelled',
+        [
+            para(
+                `Hi ${escapeHtml(params.firstName)}, the deletion of your <strong>${config.APP_NAME}</strong> account has been cancelled. Your account and everything in it stay exactly as they were.`,
+            ),
+            small('If you did not cancel this yourself, contact support.'),
+        ].join(''),
+    );
 }
 
 /** Sent when a deletion cannot go ahead until something is resolved. */
@@ -776,21 +816,37 @@ export function accountDeletionBlockedEmailTemplate(params: {
     reasons: string[];
     signInUrl: string;
 }): string {
-    const list = params.reasons.map((r) => `<li style="margin-bottom: 6px;">${escapeHtml(r)}</li>`).join('');
-    return shell('Your account deletion is on hold', [
-        para(`Hi ${escapeHtml(params.firstName)}, we could not delete your <strong>${config.APP_NAME}</strong> account yet:`),
-        `<ul style="color: #6b7280; font-size: 15px; line-height: 1.6; padding-left: 20px;">${list}</ul>`,
-        para('Once that is resolved, sign in and request deletion again from your profile, or reply to support.'),
-        button(params.signInUrl, 'Sign in'),
-    ].join(''));
+    const list = params.reasons
+        .map((r) => `<li style="margin-bottom: 6px;">${escapeHtml(r)}</li>`)
+        .join('');
+    return shell(
+        'Your account deletion is on hold',
+        [
+            para(
+                `Hi ${escapeHtml(params.firstName)}, we could not delete your <strong>${config.APP_NAME}</strong> account yet:`,
+            ),
+            `<ul style="color: #6b7280; font-size: 15px; line-height: 1.6; padding-left: 20px;">${list}</ul>`,
+            para(
+                'Once that is resolved, sign in and request deletion again from your profile, or reply to support.',
+            ),
+            button(params.signInUrl, 'Sign in'),
+        ].join(''),
+    );
 }
 
 /** The last email: sent to the address the account had, after it is gone. */
 export function accountDeletionCompletedEmailTemplate(params: { firstName: string }): string {
-    return shell('Your account has been deleted', [
-        para(`Hi ${escapeHtml(params.firstName)}, your <strong>${config.APP_NAME}</strong> account has been deleted, together with your personal details and every workspace only you used.`),
-        small('Records that belong to businesses you worked in stay with those businesses, no longer linked to your name. This is the last email we will send to this address.'),
-    ].join(''));
+    return shell(
+        'Your account has been deleted',
+        [
+            para(
+                `Hi ${escapeHtml(params.firstName)}, your <strong>${config.APP_NAME}</strong> account has been deleted, together with your personal details and every workspace only you used.`,
+            ),
+            small(
+                'Records that belong to businesses you worked in stay with those businesses, no longer linked to your name. This is the last email we will send to this address.',
+            ),
+        ].join(''),
+    );
 }
 
 /** Forwarded to the support inbox from the public contact page. */
@@ -801,12 +857,17 @@ export function contactMessageEmailTemplate(params: {
     subject: string;
     message: string;
 }): string {
-    return shell(`New ${escapeHtml(params.category)} message`, [
-        para(`<strong>${escapeHtml(params.name)}</strong> &lt;${escapeHtml(params.email)}&gt;`),
-        para(`<strong>Subject:</strong> ${escapeHtml(params.subject)}`),
-        `<div style="white-space: pre-wrap; color: #111827; font-size: 15px; line-height: 1.6; background: #f9fafb; border-radius: 8px; padding: 16px;">${escapeHtml(params.message)}</div>`,
-        small('Reply to this email to answer them directly. It is also listed on the Platform page under Support.'),
-    ].join(''));
+    return shell(
+        `New ${escapeHtml(params.category)} message`,
+        [
+            para(`<strong>${escapeHtml(params.name)}</strong> &lt;${escapeHtml(params.email)}&gt;`),
+            para(`<strong>Subject:</strong> ${escapeHtml(params.subject)}`),
+            `<div style="white-space: pre-wrap; color: #111827; font-size: 15px; line-height: 1.6; background: #f9fafb; border-radius: 8px; padding: 16px;">${escapeHtml(params.message)}</div>`,
+            small(
+                'Reply to this email to answer them directly. It is also listed on the Platform page under Support.',
+            ),
+        ].join(''),
+    );
 }
 
 // ─── Targets ───────────────────────────────────────────
@@ -818,10 +879,15 @@ export function targetAlertEmailTemplate(params: {
     body: string;
     url: string;
 }): string {
-    return shell(escapeHtml(params.title), [
-        para(`Hi ${escapeHtml(params.firstName)},`),
-        para(escapeHtml(params.body)),
-        button(params.url, 'Open target'),
-        small(`You get these because email alerts are on for this target in ${config.APP_NAME}. A manager can turn them off in the target's settings.`),
-    ].join(''));
+    return shell(
+        escapeHtml(params.title),
+        [
+            para(`Hi ${escapeHtml(params.firstName)},`),
+            para(escapeHtml(params.body)),
+            button(params.url, 'Open target'),
+            small(
+                `You get these because email alerts are on for this target in ${config.APP_NAME}. A manager can turn them off in the target's settings.`,
+            ),
+        ].join(''),
+    );
 }

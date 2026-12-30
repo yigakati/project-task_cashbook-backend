@@ -152,6 +152,12 @@ export const inviteSchema = z
 export const tenancyVersionSchema = z.object({
     expectedVersion: z.number().int().positive(),
 });
+export const respondTenancySchema = z.preprocess(
+    (v) => (v == null ? {} : v),
+    z.object({
+        expectedVersion: z.number().int().positive().optional(),
+    }),
+);
 export const endTenancySchema = z.object({
     endDate: dateOnly,
     finalPeriodAmount: money.optional(),
