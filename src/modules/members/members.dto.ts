@@ -58,6 +58,11 @@ export const importMembersSchema = z.object({
     ).min(1, 'At least one member must be selected for import'),
 });
 
+export const workspaceInviteIdParamSchema = z.object({
+    workspaceId: z.string().uuid('Invalid workspace ID'),
+    inviteId: z.string().uuid('Invalid invite ID'),
+});
+
 export type InviteMemberDto = z.infer<typeof inviteMemberSchema>;
 export type UpdateMemberRoleDto = z.infer<typeof updateMemberRoleSchema>;
 export type ImportMembersDto = z.infer<typeof importMembersSchema>;

@@ -1,9 +1,10 @@
 import { injectable, inject } from 'tsyringe';
-import { PrismaClient, WorkspaceRole } from '@prisma/client';
+import { Prisma, PrismaClient, WorkspaceRole } from '@prisma/client';
 import crypto from 'crypto';
 import { logger } from '../../utils/logger';
 import { NotFoundError, AppError } from '../../core/errors/AppError';
 import { AuditAction } from '../../core/types';
+import { withFinancialTransaction } from '../../core/db/transaction';
 
 export const WORKSPACE_INVITE_EXPIRY_DAYS = 7;
 export const WORKSPACE_INVITE_EXPIRY_MS = WORKSPACE_INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
@@ -16,56 +17,77 @@ export interface PendingInviteData {
 }
 
 /**
+ * Shared transaction-scoped advisory lock for all mutations touching a
+ * `(workspaceId, email)` pending invitation (create/re-invite, accept,
+ * decline, cancel). Serializes concurrent re-invite + accept cleanly so a
+ * recipient never joins under a stale role or triggers a 500 error.
+ */
+export async function lockWorkspaceInviteEmail(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    email: string,
+): Promise<void> {
+    const normalizedEmail = email.trim().toLowerCase();
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`pending_invite:${workspaceId}:${normalizedEmail}`}, 0))`;
+}
+
+/**
  * Manages invite flows for users.
  *
- * When a member is invited to a workspace, we store a PendingInvite with a unique token and expiry. 
+ * When a member is invited to a workspace, we store a PendingInvite with a unique token and expiry.
  * The user can explicitly accept or decline it from their dashboard.
  */
 @injectable()
 export class InvitesService {
-    constructor(
-        @inject('PrismaClient') private prisma: PrismaClient,
-    ) { }
+    constructor(@inject('PrismaClient') private prisma: PrismaClient) {}
 
     /**
-     * Create a pending invite for an unregistered email.
+     * Upsert a pending invite inside an existing transaction (caller must hold
+     * `lockWorkspaceInviteEmail(tx, workspaceId, email)`).
      */
-    async createPendingInvite(data: PendingInviteData) {
+    async upsertPendingInviteInTx(tx: Prisma.TransactionClient, data: PendingInviteData) {
         const normalizedEmail = data.email.trim().toLowerCase();
-        // Avoid duplicate invites (including legacy mixed-case rows)
-        const existing = await this.prisma.pendingInvite.findFirst({
+        const nextRole = data.role ?? WorkspaceRole.MEMBER;
+        const expiresAt = new Date(Date.now() + WORKSPACE_INVITE_EXPIRY_MS);
+        const token = crypto.randomBytes(32).toString('hex');
+
+        const existingRows = await tx.pendingInvite.findMany({
             where: {
                 workspaceId: data.workspaceId,
                 email: { equals: normalizedEmail, mode: 'insensitive' },
             },
+            orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         });
 
-        const expiresAt = new Date(Date.now() + WORKSPACE_INVITE_EXPIRY_MS);
-
-        if (existing) {
-            if (existing.expiresAt < new Date()) {
-                return this.prisma.pendingInvite.update({
-                    where: { id: existing.id },
-                    data: {
-                        email: normalizedEmail,
-                        role: data.role ?? WorkspaceRole.MEMBER,
-                        invitedById: data.invitedById,
-                        token: crypto.randomBytes(32).toString('hex'),
-                        expiresAt,
-                    },
+        if (existingRows.length > 0) {
+            // Prefer a row already stored in canonical lowercase to avoid
+            // colliding on @@unique([workspaceId, email]) while merging duplicates.
+            const canonical =
+                existingRows.find((row) => row.email === normalizedEmail) ?? existingRows[0];
+            const duplicates = existingRows.filter((row) => row.id !== canonical.id);
+            if (duplicates.length > 0) {
+                await tx.pendingInvite.deleteMany({
+                    where: { id: { in: duplicates.map((row) => row.id) } },
                 });
             }
-            logger.info('Pending invite already exists', { email: normalizedEmail, workspaceId: data.workspaceId });
-            return existing;
+
+            return tx.pendingInvite.update({
+                where: { id: canonical.id },
+                data: {
+                    email: normalizedEmail,
+                    role: nextRole,
+                    invitedById: data.invitedById,
+                    token,
+                    expiresAt,
+                },
+            });
         }
 
-        const token = crypto.randomBytes(32).toString('hex');
-
-        return this.prisma.pendingInvite.create({
+        return tx.pendingInvite.create({
             data: {
                 email: normalizedEmail,
                 workspaceId: data.workspaceId,
-                role: data.role ?? WorkspaceRole.MEMBER,
+                role: nextRole,
                 invitedById: data.invitedById,
                 token,
                 expiresAt,
@@ -74,68 +96,161 @@ export class InvitesService {
     }
 
     /**
+     * Cancel a workspace's pending invitation inside an existing transaction
+     * (caller must hold `lockWorkspaceInviteEmail`).
+     */
+    async cancelWorkspaceInviteInTx(
+        tx: Prisma.TransactionClient,
+        workspaceId: string,
+        inviteId: string,
+        cancelledByUserId: string,
+    ) {
+        const invite = await tx.pendingInvite.findFirst({
+            where: { id: inviteId, workspaceId },
+        });
+        if (!invite) {
+            throw new NotFoundError('Invitation');
+        }
+
+        const deleted = await tx.pendingInvite.deleteMany({
+            where: { id: invite.id, workspaceId },
+        });
+        if (deleted.count === 0) {
+            throw new NotFoundError('Invitation');
+        }
+
+        await tx.auditLog.create({
+            data: {
+                userId: cancelledByUserId,
+                workspaceId,
+                action: AuditAction.INVITE_CANCELLED,
+                resource: 'pending_invite',
+                resourceId: invite.id,
+                details: {
+                    cancelledEmail: invite.email.toLowerCase(),
+                    role: invite.role,
+                } as any,
+            },
+        });
+
+        return { id: invite.id, cancelled: true as const };
+    }
+
+    /**
      * Explicitly accept an invitation to join a workspace.
+     *
+     * Serialized under `lockWorkspaceInviteEmail` with re-invite/cancel/decline
+     * so concurrent role updates and double-accepts never race or 500.
      */
     async acceptInvite(inviteId: string, userId: string, email: string) {
-        const invite = await this.prisma.pendingInvite.findUnique({
+        const normalizedEmail = email.trim().toLowerCase();
+        const preview = await this.prisma.pendingInvite.findUnique({
             where: { id: inviteId },
             include: { workspace: { select: { id: true, isActive: true, type: true } } },
         });
 
-        if (!invite || invite.email.toLowerCase() !== email.trim().toLowerCase()) {
+        if (!preview || preview.email.toLowerCase() !== normalizedEmail) {
             throw new NotFoundError('Invitation');
         }
 
-        if (!invite.workspace.isActive || invite.workspace.type === 'PERSONAL') {
-            await this.prisma.pendingInvite.delete({ where: { id: invite.id } });
-            throw new AppError('This workspace is no longer accepting invitations', 400, 'INVALID_OPERATION');
+        if (!preview.workspace.isActive || preview.workspace.type === 'PERSONAL') {
+            await this.prisma.pendingInvite.deleteMany({
+                where: {
+                    id: preview.id,
+                    workspace: { OR: [{ isActive: false }, { type: 'PERSONAL' }] },
+                },
+            });
+            throw new AppError(
+                'This workspace is no longer accepting invitations',
+                400,
+                'INVALID_OPERATION',
+            );
         }
 
-        if (invite.expiresAt < new Date()) {
-            await this.prisma.pendingInvite.delete({ where: { id: invite.id } });
+        if (preview.expiresAt < new Date()) {
+            // Only delete if still expired so a concurrent re-invite renewal is never wiped.
+            await this.prisma.pendingInvite.deleteMany({
+                where: { id: preview.id, expiresAt: { lt: new Date() } },
+            });
             throw new AppError('Invitation has expired', 400, 'INVITE_EXPIRED');
         }
 
-        const member = await this.prisma.$transaction(async (tx) => {
-            // Check if user is already a member
-            const existingMember = await tx.workspaceMember.findUnique({
-                where: {
-                    workspaceId_userId: {
-                        workspaceId: invite.workspaceId,
-                        userId,
-                    },
-                },
-            });
+        const member = await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                // Acquire the shared (workspace, email) lock BEFORE reading or claiming.
+                await lockWorkspaceInviteEmail(tx, preview.workspaceId, normalizedEmail);
+                await tx.$queryRaw`SELECT id FROM pending_invites WHERE id = ${inviteId}::uuid FOR UPDATE`;
+                const invite = await tx.pendingInvite.findUnique({
+                    where: { id: inviteId },
+                    include: { workspace: { select: { id: true, isActive: true, type: true } } },
+                });
 
-            let newMember;
-            if (!existingMember) {
-                newMember = await tx.workspaceMember.create({
-                    data: {
+                if (!invite || invite.email.toLowerCase() !== normalizedEmail) {
+                    throw new NotFoundError('Invitation');
+                }
+                if (!invite.workspace.isActive || invite.workspace.type === 'PERSONAL') {
+                    throw new AppError(
+                        'This workspace is no longer accepting invitations',
+                        400,
+                        'INVALID_OPERATION',
+                    );
+                }
+                if (invite.expiresAt < new Date()) {
+                    throw new AppError('Invitation has expired', 400, 'INVITE_EXPIRED');
+                }
+
+                // Atomically claim the invite (and clear any legacy mixed-case duplicates for this workspace/email).
+                const claimed = await tx.pendingInvite.deleteMany({
+                    where: { id: invite.id },
+                });
+                if (claimed.count === 0) {
+                    throw new NotFoundError('Invitation');
+                }
+
+                await tx.pendingInvite.deleteMany({
+                    where: {
                         workspaceId: invite.workspaceId,
-                        userId,
-                        role: invite.role,
+                        email: { equals: normalizedEmail, mode: 'insensitive' },
                     },
                 });
 
-                await tx.auditLog.create({
-                    data: {
-                        userId,
-                        workspaceId: invite.workspaceId,
-                        action: AuditAction.MEMBER_INVITED,
-                        resource: 'workspace_member',
-                        resourceId: newMember.id,
-                        details: { acceptedInviteId: invite.id } as any,
+                // Check if user is already a member
+                const existingMember = await tx.workspaceMember.findUnique({
+                    where: {
+                        workspaceId_userId: {
+                            workspaceId: invite.workspaceId,
+                            userId,
+                        },
                     },
                 });
-            }
 
-            // Remove the invite
-            await tx.pendingInvite.delete({
-                where: { id: invite.id },
-            });
+                let newMember;
+                if (!existingMember) {
+                    newMember = await tx.workspaceMember.create({
+                        data: {
+                            workspaceId: invite.workspaceId,
+                            userId,
+                            role: invite.role,
+                        },
+                    });
 
-            return existingMember || newMember;
-        });
+                    await tx.auditLog.create({
+                        data: {
+                            userId,
+                            workspaceId: invite.workspaceId,
+                            action: AuditAction.MEMBER_INVITED,
+                            resource: 'workspace_member',
+                            resourceId: newMember.id,
+                            details: { acceptedInviteId: invite.id, role: invite.role } as any,
+                        },
+                    });
+                }
+
+                return existingMember || newMember;
+            },
+            { label: 'pending-invite-accept' },
+        );
 
         logger.info(`User ${userId} accepted invite ${inviteId}`);
         return member;
@@ -146,30 +261,46 @@ export class InvitesService {
      */
     async declineInvite(inviteId: string, email: string) {
         const normalizedEmail = email.trim().toLowerCase();
-        const invite = await this.prisma.pendingInvite.findUnique({
+        const preview = await this.prisma.pendingInvite.findUnique({
             where: { id: inviteId },
+            select: { workspaceId: true, email: true },
         });
-
-        if (!invite || invite.email.toLowerCase() !== normalizedEmail) {
+        if (!preview || preview.email.toLowerCase() !== normalizedEmail) {
             throw new NotFoundError('Invitation');
         }
 
-        await this.prisma.$transaction(async (tx) => {
-            await tx.pendingInvite.delete({
-                where: { id: invite.id },
-            });
+        await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                await lockWorkspaceInviteEmail(tx, preview.workspaceId, normalizedEmail);
+                const invite = await tx.pendingInvite.findUnique({
+                    where: { id: inviteId },
+                });
 
-            await tx.auditLog.create({
-                data: {
-                    userId: null,
-                    workspaceId: invite.workspaceId,
-                    action: 'INVITE_DECLINED',
-                    resource: 'pending_invite',
-                    resourceId: invite.id,
-                    details: { declinedByEmail: normalizedEmail } as any,
-                },
-            });
-        });
+                if (!invite || invite.email.toLowerCase() !== normalizedEmail) {
+                    throw new NotFoundError('Invitation');
+                }
+
+                const deleted = await tx.pendingInvite.deleteMany({
+                    where: { id: invite.id },
+                });
+                if (deleted.count === 0) {
+                    throw new NotFoundError('Invitation');
+                }
+
+                await tx.auditLog.create({
+                    data: {
+                        userId: null,
+                        workspaceId: invite.workspaceId,
+                        action: 'INVITE_DECLINED',
+                        resource: 'pending_invite',
+                        resourceId: invite.id,
+                        details: { declinedByEmail: normalizedEmail } as any,
+                    },
+                });
+            },
+            { label: 'pending-invite-decline' },
+        );
 
         logger.info(`Email ${normalizedEmail} declined invite ${inviteId}`);
         return { success: true };

@@ -15,7 +15,10 @@ import jwt from 'jsonwebtoken';
 import { resetDatabase, testPrisma } from '../setup';
 import { addWorkspaceMember, createUser, createWorkspace } from '../factories';
 import { config } from '../../config';
-import { workspaceInviteEmailTemplate, workspaceInviteSignupEmailTemplate } from '../../utils/emailTemplates';
+import {
+    workspaceInviteEmailTemplate,
+    workspaceInviteSignupEmailTemplate,
+} from '../../utils/emailTemplates';
 
 let app: import('express').Express;
 type User = Awaited<ReturnType<typeof createUser>>;
@@ -225,24 +228,29 @@ describe('Personal workspace member guards & received invitations', () => {
         expect(acceptRes.status).toBe(400);
         expect(acceptRes.body.code).toBe('INVITE_EXPIRED');
 
-        const stillExists = await testPrisma.pendingInvite.findUnique({ where: { id: expired.id } });
+        const stillExists = await testPrisma.pendingInvite.findUnique({
+            where: { id: expired.id },
+        });
         expect(stillExists).toBeNull();
     });
 
-    it('renders APP_URL links and 7-day expiry date in both invite email templates', () => {
+    it('renders APP_URL links, prefilled signup email, HTML escaping, and dynamic expiry in invite templates', () => {
         const expectedBase = config.APP_URL.replace(/\/$/, '');
-        const expiresAt = new Date('2027-01-05T12:00:00.000Z');
+        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
         const existingHtml = workspaceInviteEmailTemplate(
-            'Alice',
-            'Savannah Co',
+            '<b>Alice</b>',
+            '<a href="https://evil.test">Savannah Co</a>',
             'Boss',
             'ACCOUNTANT',
             expiresAt,
         );
         expect(existingHtml).toContain(`href="${expectedBase}/team?tab=received"`);
         expect(existingHtml).toContain('7 days');
-        expect(existingHtml).toContain('Jan 5, 2027');
+        expect(existingHtml).not.toContain('<a href="https://evil.test">');
+        expect(existingHtml).toContain(
+            '&lt;a href=&quot;https://evil.test&quot;&gt;Savannah Co&lt;/a&gt;',
+        );
 
         const signupHtml = workspaceInviteSignupEmailTemplate(
             'alice@test.local',
@@ -251,8 +259,210 @@ describe('Personal workspace member guards & received invitations', () => {
             'MEMBER',
             expiresAt,
         );
-        expect(signupHtml).toContain(`href="${expectedBase}/signup"`);
+        expect(signupHtml).toContain(`href="${expectedBase}/signup?email=alice%40test.local"`);
         expect(signupHtml).toContain('7 days');
-        expect(signupHtml).toContain('Jan 5, 2027');
+    });
+
+    it('updates role on re-invite, enforces role-authority on overwrite & cancel, and writes INVITE_CANCELLED audit (Major #1)', async () => {
+        const owner = await createUser({ email: 'owner-m1@test.local' });
+        const hr = await createUser({ email: 'hr-m1@test.local' });
+        const invitee = await createUser({ email: 'invitee-m1@test.local' });
+        const business = await createWorkspace(owner.id, { name: 'Role Fix Co' });
+        await addWorkspaceMember(business.id, owner.id, 'OWNER');
+        await addWorkspaceMember(business.id, hr.id, 'HR');
+
+        // Owner invites as ADMIN
+        const first = await request(app)
+            .post(`/api/v1/workspaces/${business.id}/members`)
+            .set('Cookie', cookieFor(owner))
+            .send({ email: invitee.email, role: 'ADMIN' });
+        expect(first.status).toBe(200);
+        expect(first.body.data.role).toBe('ADMIN');
+        const inviteId = first.body.data.id as string;
+
+        // HR cannot overwrite Owner's ADMIN invitation with MEMBER
+        const hrOverwrite = await request(app)
+            .post(`/api/v1/workspaces/${business.id}/members`)
+            .set('Cookie', cookieFor(hr))
+            .send({ email: invitee.email, role: 'MEMBER' });
+        expect(hrOverwrite.status).toBe(403);
+
+        // HR cannot cancel Owner's ADMIN invitation
+        const hrCancel = await request(app)
+            .delete(`/api/v1/workspaces/${business.id}/members/invites/${inviteId}`)
+            .set('Cookie', cookieFor(hr));
+        expect(hrCancel.status).toBe(403);
+
+        // Owner corrects ADMIN invite to MEMBER -> recipient joins as MEMBER
+        const corrected = await request(app)
+            .post(`/api/v1/workspaces/${business.id}/members`)
+            .set('Cookie', cookieFor(owner))
+            .send({ email: invitee.email, role: 'MEMBER' });
+        expect(corrected.status).toBe(200);
+        expect(corrected.body.data.id).toBe(inviteId);
+        expect(corrected.body.data.role).toBe('MEMBER');
+
+        const accepted = await request(app)
+            .post(`/api/v1/invites/${inviteId}/accept`)
+            .set('Cookie', cookieFor(invitee));
+        expect(accepted.status).toBe(200);
+        expect(accepted.body.data.role).toBe('MEMBER');
+
+        // Owner invites another user and cancels -> deleted + audited
+        const second = await request(app)
+            .post(`/api/v1/workspaces/${business.id}/members`)
+            .set('Cookie', cookieFor(owner))
+            .send({ email: 'cancelme@test.local', role: 'ACCOUNTANT' });
+        expect(second.status).toBe(200);
+        const cancelId = second.body.data.id as string;
+
+        const cancelled = await request(app)
+            .delete(`/api/v1/workspaces/${business.id}/members/invites/${cancelId}`)
+            .set('Cookie', cookieFor(owner));
+        expect(cancelled.status).toBe(200);
+        expect(await testPrisma.pendingInvite.findUnique({ where: { id: cancelId } })).toBeNull();
+
+        const audit = await testPrisma.auditLog.findFirst({
+            where: { workspaceId: business.id, action: 'INVITE_CANCELLED', resourceId: cancelId },
+        });
+        expect(audit).not.toBeNull();
+    });
+
+    it('handles concurrent double-accept cleanly without 500 and merges legacy mixed-case duplicates on re-invite (Minor #16)', async () => {
+        const owner = await createUser({ email: 'owner-m16@test.local' });
+        const invitee = await createUser({ email: 'dup.user@test.local' });
+        const business = await createWorkspace(owner.id, { name: 'Dup Co' });
+        await addWorkspaceMember(business.id, owner.id, 'OWNER');
+
+        // Seed two legacy mixed-case duplicate invites
+        await testPrisma.pendingInvite.createMany({
+            data: [
+                {
+                    email: 'Dup.User@Test.Local',
+                    workspaceId: business.id,
+                    role: 'MEMBER',
+                    invitedById: owner.id,
+                    token: randomUUID(),
+                    expiresAt: new Date(Date.now() + 60_000),
+                },
+                {
+                    email: 'DUP.USER@test.local',
+                    workspaceId: business.id,
+                    role: 'MEMBER',
+                    invitedById: owner.id,
+                    token: randomUUID(),
+                    expiresAt: new Date(Date.now() + 60_000),
+                },
+            ],
+        });
+
+        // Re-inviting merges legacy duplicates cleanly into one lowercase row
+        const merged = await request(app)
+            .post(`/api/v1/workspaces/${business.id}/members`)
+            .set('Cookie', cookieFor(owner))
+            .send({ email: 'dup.user@test.local', role: 'HR' });
+        expect(merged.status).toBe(200);
+        expect(merged.body.data.role).toBe('HR');
+        const rows = await testPrisma.pendingInvite.findMany({
+            where: { workspaceId: business.id },
+        });
+        expect(rows).toHaveLength(1);
+        expect(rows[0].email).toBe('dup.user@test.local');
+
+        // Concurrent double-accept -> one 200 and one 404, zero 500s
+        const [r1, r2] = await Promise.all([
+            request(app)
+                .post(`/api/v1/invites/${rows[0].id}/accept`)
+                .set('Cookie', cookieFor(invitee)),
+            request(app)
+                .post(`/api/v1/invites/${rows[0].id}/accept`)
+                .set('Cookie', cookieFor(invitee)),
+        ]);
+        const statuses = [r1.status, r2.status].sort();
+        expect(statuses).toEqual([200, 404]);
+    });
+
+    it('serializes concurrent re-invite with accept so zero 500s or stale-role/orphan invites occur (Item #7)', async () => {
+        const owner = await createUser({ email: 'owner-race7@test.local' });
+        const business = await createWorkspace(owner.id, { name: 'Race7 Corp' });
+        await addWorkspaceMember(business.id, owner.id, 'OWNER');
+
+        for (let i = 0; i < 10; i += 1) {
+            const invitee = await createUser({ email: `race7-${i}@test.local` });
+            const initial = await request(app)
+                .post(`/api/v1/workspaces/${business.id}/members`)
+                .set('Cookie', cookieFor(owner))
+                .send({ email: invitee.email, role: 'ADMIN' });
+            expect(initial.status).toBe(200);
+            const inviteId = initial.body.data.id as string;
+
+            const [reinviteRes, acceptRes] = await Promise.all([
+                request(app)
+                    .post(`/api/v1/workspaces/${business.id}/members`)
+                    .set('Cookie', cookieFor(owner))
+                    .send({ email: invitee.email, role: 'MEMBER' }),
+                request(app)
+                    .post(`/api/v1/invites/${inviteId}/accept`)
+                    .set('Cookie', cookieFor(invitee)),
+            ]);
+
+            expect(reinviteRes.status).toBeLessThan(500);
+            expect(acceptRes.status).toBe(200);
+            expect([200, 409]).toContain(reinviteRes.status);
+
+            // If re-invite committed before accept (200), invitee MUST have joined as MEMBER, never ADMIN.
+            if (reinviteRes.status === 200) {
+                expect(acceptRes.body.data.role).toBe('MEMBER');
+            }
+
+            // Never leave an orphaned pending_invite after acceptance.
+            const leftover = await testPrisma.pendingInvite.count({
+                where: { workspaceId: business.id, email: invitee.email },
+            });
+            expect(leftover).toBe(0);
+        }
+    });
+
+    it('deletes open pending invitations for imported members so stale Admin invites cannot survive removal (Gap #1)', async () => {
+        const owner = await createUser({ email: 'owner-import@test.local' });
+        const staff = await createUser({ email: 'staff-import@test.local' });
+        const sourceBiz = await createWorkspace(owner.id, { name: 'Source Corp' });
+        const targetBiz = await createWorkspace(owner.id, { name: 'Target Corp' });
+        await addWorkspaceMember(sourceBiz.id, owner.id, 'OWNER');
+        await addWorkspaceMember(sourceBiz.id, staff.id, 'MEMBER');
+        await addWorkspaceMember(targetBiz.id, owner.id, 'OWNER');
+
+        // Invite staff as ADMIN into targetBiz first
+        const inv = await request(app)
+            .post(`/api/v1/workspaces/${targetBiz.id}/members`)
+            .set('Cookie', cookieFor(owner))
+            .send({ email: staff.email, role: 'ADMIN' });
+        expect(inv.status).toBe(200);
+        const oldInviteId = inv.body.data.id as string;
+
+        // Import staff as MEMBER into targetBiz -> old ADMIN invite must be deleted
+        const imported = await request(app)
+            .post(`/api/v1/workspaces/${targetBiz.id}/members/import`)
+            .set('Cookie', cookieFor(owner))
+            .send({
+                sourceWorkspaceId: sourceBiz.id,
+                members: [{ userId: staff.id, role: 'MEMBER' }],
+            });
+        expect(imported.status).toBe(200);
+        expect(imported.body.data.importedCount).toBe(1);
+        expect(
+            await testPrisma.pendingInvite.findUnique({ where: { id: oldInviteId } }),
+        ).toBeNull();
+
+        // Remove staff and verify the old invite cannot bring them back as ADMIN
+        const removed = await request(app)
+            .delete(`/api/v1/workspaces/${targetBiz.id}/members/${staff.id}`)
+            .set('Cookie', cookieFor(owner));
+        expect(removed.status).toBe(200);
+
+        const tryAccept = await request(app)
+            .post(`/api/v1/invites/${oldInviteId}/accept`)
+            .set('Cookie', cookieFor(staff));
+        expect(tryAccept.status).toBe(404);
     });
 });

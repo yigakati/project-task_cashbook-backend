@@ -1,17 +1,34 @@
 import { config } from '../config';
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const escapeHtml = (value: string) =>
+    value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+function utcCalendarDaysBetween(target: Date, now: Date): number {
+    const targetDay = Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate());
+    const nowDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    return Math.round((targetDay - nowDay) / DAY_MS);
+}
+
 /**
  * Branded email template for email verification OTP.
  */
 export function verificationEmailTemplate(firstName: string, otp: string): string {
+    const safeFirstName = escapeHtml(firstName);
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
         <h2 style="color: #111827; margin-bottom: 8px;">Verify your email</h2>
         <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
-            Hi ${firstName}, welcome to <strong>${config.APP_NAME}</strong>! Use the code below to verify your email address.
+            Hi ${safeFirstName}, welcome to <strong>${escapeHtml(config.APP_NAME)}</strong>! Use the code below to verify your email address.
         </p>
         <div style="text-align: center; margin: 28px 0;">
-            <span style="display: inline-block; font-size: 32px; font-weight: 700; letter-spacing: 6px; color: #111827; background: #f3f4f6; padding: 14px 28px; border-radius: 8px;">${otp}</span>
+            <span style="display: inline-block; font-size: 32px; font-weight: 700; letter-spacing: 6px; color: #111827; background: #f3f4f6; padding: 14px 28px; border-radius: 8px;">${escapeHtml(otp)}</span>
         </div>
         <p style="color: #9ca3af; font-size: 13px;">
             This code expires in <strong>15 minutes</strong>. If you didn't create an account, you can safely ignore this email.
@@ -23,14 +40,15 @@ export function verificationEmailTemplate(firstName: string, otp: string): strin
  * Branded email template for password-reset OTP.
  */
 export function passwordResetEmailTemplate(firstName: string, otp: string): string {
+    const safeFirstName = escapeHtml(firstName);
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
         <h2 style="color: #111827; margin-bottom: 8px;">Reset your password</h2>
         <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
-            Hi ${firstName}, we received a request to reset your <strong>${config.APP_NAME}</strong> password. Use the code below to proceed.
+            Hi ${safeFirstName}, we received a request to reset your <strong>${escapeHtml(config.APP_NAME)}</strong> password. Use the code below to proceed.
         </p>
         <div style="text-align: center; margin: 28px 0;">
-            <span style="display: inline-block; font-size: 32px; font-weight: 700; letter-spacing: 6px; color: #111827; background: #f3f4f6; padding: 14px 28px; border-radius: 8px;">${otp}</span>
+            <span style="display: inline-block; font-size: 32px; font-weight: 700; letter-spacing: 6px; color: #111827; background: #f3f4f6; padding: 14px 28px; border-radius: 8px;">${escapeHtml(otp)}</span>
         </div>
         <p style="color: #9ca3af; font-size: 13px;">
             This code expires in <strong>15 minutes</strong>. If you didn't request a password reset, you can safely ignore this email.
@@ -49,6 +67,32 @@ function formatInviteExpiryDate(expiresAt?: Date): string | null {
 }
 
 /**
+ * Build a consistent UTC calendar-day expiry sentence so the relative day
+ * wording ("today", "tomorrow", "in N days") always matches the formatted date
+ * and reflects the actual `expiresAt` timestamp rather than a hardcoded window.
+ */
+export function formatInviteExpirySentence(
+    expiresAt: Date | undefined,
+    fallbackDays: number,
+    subject = 'This invitation',
+    now = new Date(),
+): string {
+    const expiryDate = formatInviteExpiryDate(expiresAt);
+    if (!expiresAt || !expiryDate) {
+        const unit = fallbackDays === 1 ? '1 day' : `${fallbackDays} days`;
+        return `${subject} expires in <strong>${unit}</strong>.`;
+    }
+    const daysLeft = utcCalendarDaysBetween(expiresAt, now);
+    if (daysLeft <= 0) {
+        return `${subject} expires <strong>today</strong> (on <strong>${expiryDate}</strong>).`;
+    }
+    if (daysLeft === 1) {
+        return `${subject} expires <strong>tomorrow</strong> (on <strong>${expiryDate}</strong>).`;
+    }
+    return `${subject} expires in <strong>${daysLeft} days</strong> (on <strong>${expiryDate}</strong>).`;
+}
+
+/**
  * Invitation email for users who already have an account.
  * Tells them they've been invited and links straight to their invitations view.
  */
@@ -59,18 +103,20 @@ export function workspaceInviteEmailTemplate(
     role: string,
     expiresAt?: Date,
 ): string {
-    const expiryDate = formatInviteExpiryDate(expiresAt);
-    const expiryText = expiryDate
-        ? `This invitation expires in <strong>7 days</strong> (on <strong>${expiryDate}</strong>).`
-        : 'This invitation expires in <strong>7 days</strong>.';
+    const safeRecipient = escapeHtml(recipientName);
+    const safeWorkspace = escapeHtml(workspaceName);
+    const safeInviter = escapeHtml(inviterName);
+    const safeRole = escapeHtml(role);
+    const safeApp = escapeHtml(config.APP_NAME);
+    const expiryText = formatInviteExpirySentence(expiresAt, 7, 'This invitation');
 
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
         <h2 style="color: #111827; margin-bottom: 8px;">You've been invited to a workspace</h2>
         <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
-            Hi ${recipientName}, <strong>${inviterName}</strong> has invited you to join the
-            <strong>${workspaceName}</strong> workspace on <strong>${config.APP_NAME}</strong>
-            as a <strong>${role}</strong>.
+            Hi ${safeRecipient}, <strong>${safeInviter}</strong> has invited you to join the
+            <strong>${safeWorkspace}</strong> workspace on <strong>${safeApp}</strong>
+            as a <strong>${safeRole}</strong>.
         </p>
         <div style="text-align: center; margin: 28px 0;">
             <a href="${config.APP_URL.replace(/\/$/, '')}/team?tab=received" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Log in to review your invitations</a>
@@ -92,24 +138,27 @@ export function workspaceInviteSignupEmailTemplate(
     role: string,
     expiresAt?: Date,
 ): string {
-    const expiryDate = formatInviteExpiryDate(expiresAt);
-    const expiryText = expiryDate
-        ? `This invitation expires in <strong>7 days</strong> (on <strong>${expiryDate}</strong>).`
-        : 'This invitation expires in <strong>7 days</strong>.';
+    const safeEmail = escapeHtml(email);
+    const safeWorkspace = escapeHtml(workspaceName);
+    const safeInviter = escapeHtml(inviterName);
+    const safeRole = escapeHtml(role);
+    const safeApp = escapeHtml(config.APP_NAME);
+    const signupUrl = `${config.APP_URL.replace(/\/$/, '')}/signup?email=${encodeURIComponent(email)}`;
+    const expiryText = formatInviteExpirySentence(expiresAt, 7, 'This invitation');
 
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
-        <h2 style="color: #111827; margin-bottom: 8px;">You've been invited to join ${config.APP_NAME}</h2>
+        <h2 style="color: #111827; margin-bottom: 8px;">You've been invited to join ${safeApp}</h2>
         <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
-            Hi there! <strong>${inviterName}</strong> has invited you to join the
-            <strong>${workspaceName}</strong> workspace on <strong>${config.APP_NAME}</strong>
-            as a <strong>${role}</strong>.
+            Hi there! <strong>${safeInviter}</strong> has invited you to join the
+            <strong>${safeWorkspace}</strong> workspace on <strong>${safeApp}</strong>
+            as a <strong>${safeRole}</strong>.
         </p>
         <div style="text-align: center; margin: 28px 0;">
-            <a href="${config.APP_URL.replace(/\/$/, '')}/signup" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Sign up to join</a>
+            <a href="${signupUrl}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Sign up to join</a>
         </div>
         <p style="color: #9ca3af; font-size: 13px; line-height: 1.5;">
-            Create your account using <strong>${email}</strong> to review and accept this invitation from <strong>Team &amp; Invites</strong>. ${expiryText}
+            Create your account using <strong>${safeEmail}</strong> to review and accept this invitation from <strong>Team &amp; Invites</strong>. ${expiryText}
         </p>
     </div>`;
 }
@@ -118,11 +167,13 @@ export function workspaceInviteSignupEmailTemplate(
  * Onboarding welcome email template for newly verified/created users.
  */
 export function welcomeEmailTemplate(firstName: string): string {
+    const safeFirstName = escapeHtml(firstName);
+    const safeApp = escapeHtml(config.APP_NAME);
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
-        <h2 style="color: #111827; margin-bottom: 8px;">Welcome to ${config.APP_NAME}!</h2>
+        <h2 style="color: #111827; margin-bottom: 8px;">Welcome to ${safeApp}!</h2>
         <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
-            Hi ${firstName}, we're absolutely thrilled to have you here! Our platform is designed to give you the best features to manage your accounts seamlessly and track your cash flows with unparalleled precision.
+            Hi ${safeFirstName}, we're absolutely thrilled to have you here! Our platform is designed to give you the best features to manage your accounts seamlessly and track your cash flows with unparalleled precision.
         </p>
         <div style="text-align: center; margin: 28px 0;">
             <a href="${config.CORS_ORIGINS}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Get Started Now</a>
@@ -131,7 +182,7 @@ export function welcomeEmailTemplate(firstName: string): string {
             If you ever need any assistance, feel free to reach out. We are always here to help you succeed!
         </p>
         <p style="color: #9ca3af; font-size: 13px; margin-top: 32px;">
-            The ${config.APP_NAME} Team
+            The ${safeApp} Team
         </p>
     </div>`;
 }
@@ -496,26 +547,167 @@ export function contactInviteSignupEmailTemplate(params: {
     senderName: string;
     message: string | null;
     signupUrl: string;
+    expiresAt?: Date;
+    expiryDays?: number;
 }): string {
-    const { senderName, message, signupUrl } = params;
+    const { senderName, message, signupUrl, expiresAt, expiryDays = 30 } = params;
+    const safeSender = escapeHtml(senderName);
+    const safeMessage = message ? escapeHtml(message) : null;
+    const expiryNote = formatInviteExpirySentence(expiresAt, expiryDays, 'This invitation');
+
     return `
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
-        <h2 style="color: #111827; margin-bottom: 8px;">${senderName} wants to add you as a contact</h2>
+        <h2 style="color: #111827; margin-bottom: 8px;">${safeSender} wants to add you as a contact</h2>
         <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
-            <strong>${senderName}</strong> uses <strong>${config.APP_NAME}</strong> to keep
+            <strong>${safeSender}</strong> uses <strong>${escapeHtml(config.APP_NAME)}</strong> to keep
             track of who they do business with, and would like to record you as a contact.
         </p>
-        ${message ? `<blockquote style="margin: 20px 0; padding: 12px 16px; border-left: 3px solid #e5e7eb; color: #4b5563; font-size: 14px; font-style: italic;">${message}</blockquote>` : ''}
+        ${safeMessage ? `<blockquote style="margin: 20px 0; padding: 12px 16px; border-left: 3px solid #e5e7eb; color: #4b5563; font-size: 14px; font-style: italic;">${safeMessage}</blockquote>` : ''}
         <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
             Create a free account and the request will be waiting for you. You choose
-            which of your businesses to share, what to share, and you can decline.
+            which of your workspaces to share, what to share, and you can decline.
         </p>
         <div style="text-align: center; margin: 28px 0;">
             <a href="${signupUrl}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Create an account</a>
         </div>
-        <p style="color: #9ca3af; font-size: 13px;">
-            If you do not know ${senderName}, you can ignore this email — nothing is shared
+        <p style="color: #9ca3af; font-size: 13px; line-height: 1.5;">
+            ${expiryNote} If you do not know ${safeSender}, you can ignore this email — nothing is shared
             unless you accept.
+        </p>
+    </div>`;
+}
+
+/**
+ * Sent to an email address with no InChange account when a landlord invites
+ * them directly from a property/unit tenancy assignment.
+ */
+export function housingTenantSignupEmailTemplate(params: {
+    senderName: string;
+    propertyName: string;
+    unitName: string;
+    message: string | null;
+    signupUrl: string;
+    expiresAt?: Date;
+    expiryDays?: number;
+}): string {
+    const { senderName, propertyName, unitName, message, signupUrl, expiresAt, expiryDays = 14 } = params;
+    const safeSender = escapeHtml(senderName);
+    const safeProperty = escapeHtml(propertyName);
+    const safeUnit = escapeHtml(unitName);
+    const safeMessage = message ? escapeHtml(message) : null;
+    const expiryNote = formatInviteExpirySentence(expiresAt, expiryDays, 'This invitation');
+
+    return `
+    <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
+        <h2 style="color: #111827; margin-bottom: 8px;">You've been invited to a tenancy</h2>
+        <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
+            <strong>${safeSender}</strong> has invited you to review and connect your tenancy for
+            <strong>${safeProperty} · ${safeUnit}</strong> on <strong>${escapeHtml(config.APP_NAME)}</strong>.
+        </p>
+        ${safeMessage ? `<blockquote style="margin: 20px 0; padding: 12px 16px; border-left: 3px solid #e5e7eb; color: #4b5563; font-size: 14px; font-style: italic;">${safeMessage}</blockquote>` : ''}
+        <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
+            Create a free account with this email address to connect with <strong>${safeSender}</strong>
+            and review your move-in dates, rent schedule, and receipts. Nothing is shared or accepted until you confirm.
+        </p>
+        <div style="text-align: center; margin: 28px 0;">
+            <a href="${signupUrl}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Create an account to review</a>
+        </div>
+        <p style="color: #9ca3af; font-size: 13px; line-height: 1.5;">
+            ${expiryNote} If you do not recognize this property or ${safeSender}, you can safely ignore this email.
+        </p>
+    </div>`;
+}
+
+/**
+ * Sent to an existing InChange user who is not yet a linked contact of the
+ * landlord workspace when invited directly from a property/unit tenancy.
+ */
+export function housingTenantConnectEmailTemplate(params: {
+    recipientName: string;
+    senderName: string;
+    propertyName: string;
+    unitName: string;
+    message: string | null;
+    contactsUrl: string;
+    expiresAt?: Date;
+    expiryDays?: number;
+    needsVerification?: boolean;
+}): string {
+    const {
+        recipientName,
+        senderName,
+        propertyName,
+        unitName,
+        message,
+        contactsUrl,
+        expiresAt,
+        expiryDays = 14,
+        needsVerification = false,
+    } = params;
+    const safeRecipient = escapeHtml(recipientName);
+    const safeSender = escapeHtml(senderName);
+    const safeProperty = escapeHtml(propertyName);
+    const safeUnit = escapeHtml(unitName);
+    const safeMessage = message ? escapeHtml(message) : null;
+    const expiryNote = formatInviteExpirySentence(expiresAt, expiryDays, 'This request');
+    const actionCopy = needsVerification
+        ? `Please verify your account email address first, then sign in to review and accept the connection request. Once accepted, your tenancy terms for <strong>${safeProperty} · ${safeUnit}</strong> will open automatically in <strong>My tenancies</strong>.`
+        : `Once you accept the contact request, your tenancy terms for <strong>${safeProperty} · ${safeUnit}</strong> will open automatically in <strong>My tenancies</strong> for your review.`;
+    const ctaLabel = needsVerification ? 'Verify your account &amp; review' : 'Review connection request';
+
+    return `
+    <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
+        <h2 style="color: #111827; margin-bottom: 8px;">Connect for your tenancy at ${safeProperty}</h2>
+        <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
+            Hi ${safeRecipient}, <strong>${safeSender}</strong> would like to connect with you for your tenancy at
+            <strong>${safeProperty} · ${safeUnit}</strong> on <strong>${escapeHtml(config.APP_NAME)}</strong>.
+        </p>
+        ${safeMessage ? `<blockquote style="margin: 20px 0; padding: 12px 16px; border-left: 3px solid #e5e7eb; color: #4b5563; font-size: 14px; font-style: italic;">${safeMessage}</blockquote>` : ''}
+        <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
+            ${actionCopy}
+        </p>
+        <div style="text-align: center; margin: 28px 0;">
+            <a href="${contactsUrl}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">${ctaLabel}</a>
+        </div>
+        <p style="color: #9ca3af; font-size: 13px; line-height: 1.5;">
+            ${expiryNote} You can decline if you do not expect a tenancy with ${safeSender}.
+        </p>
+    </div>`;
+}
+
+/**
+ * Sent to an already-linked tenant user when their tenancy terms are ready to
+ * review and accept in My tenancies.
+ */
+export function housingTenancyAssignedEmailTemplate(params: {
+    recipientName: string;
+    senderName: string;
+    propertyName: string;
+    unitName: string;
+    reviewUrl: string;
+}): string {
+    const { recipientName, senderName, propertyName, unitName, reviewUrl } = params;
+    const safeRecipient = escapeHtml(recipientName);
+    const safeSender = escapeHtml(senderName);
+    const safeProperty = escapeHtml(propertyName);
+    const safeUnit = escapeHtml(unitName);
+
+    return `
+    <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px; background: #ffffff; border-radius: 12px; border: 1px solid #e5e7eb;">
+        <h2 style="color: #111827; margin-bottom: 8px;">Review your tenancy for ${safeProperty} · ${safeUnit}</h2>
+        <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
+            Hi ${safeRecipient}, <strong>${safeSender}</strong> has assigned you to
+            <strong>${safeProperty} · ${safeUnit}</strong> on <strong>${config.APP_NAME}</strong>.
+        </p>
+        <p style="color: #6b7280; font-size: 15px; line-height: 1.6;">
+            Open <strong>My tenancies</strong> to review the move-in date, monthly rent, and due day before accepting.
+            Accepting does not record a payment.
+        </p>
+        <div style="text-align: center; margin: 28px 0;">
+            <a href="${reviewUrl}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">Review tenancy terms</a>
+        </div>
+        <p style="color: #9ca3af; font-size: 13px; line-height: 1.5;">
+            If any detail looks wrong, you can decline and ask ${safeSender} to update the terms.
         </p>
     </div>`;
 }
@@ -538,9 +730,6 @@ const button = (href: string, label: string) => `
         <div style="text-align: center; margin: 28px 0;">
             <a href="${href}" style="display: inline-block; padding: 12px 32px; background: #111827; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 15px;">${label}</a>
         </div>`;
-
-const escapeHtml = (value: string) =>
-    value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 const longDate = (date: Date) =>
     date.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });

@@ -1,8 +1,14 @@
 import { injectable, inject } from 'tsyringe';
 import { assertWorkspaceFeature } from '../../core/features/feature-access';
-import { PrismaClient, WorkSessionStatus } from '@prisma/client';
+import { Prisma, PrismaClient, WorkSessionStatus } from '@prisma/client';
+import { withFinancialTransaction } from '../../core/db/transaction';
 import { MembersRepository } from './members.repository';
-import { NotFoundError, ConflictError, AuthorizationError, AppError } from '../../core/errors/AppError';
+import {
+    NotFoundError,
+    ConflictError,
+    AuthorizationError,
+    AppError,
+} from '../../core/errors/AppError';
 import { AuditAction, WorkspaceRole } from '../../core/types';
 import {
     assignableRoles,
@@ -11,9 +17,12 @@ import {
 } from '../../core/types/workspace-permissions';
 import { workspaceUserCan } from '../../core/authz/workspace-access';
 import { InviteMemberDto, UpdateMemberRoleDto, ImportMembersDto } from './members.dto';
-import { InvitesService } from '../invites/invites.service';
+import { InvitesService, lockWorkspaceInviteEmail } from '../invites/invites.service';
 import { sendEmail } from '../../config/email';
-import { workspaceInviteEmailTemplate, workspaceInviteSignupEmailTemplate } from '../../utils/emailTemplates';
+import {
+    workspaceInviteEmailTemplate,
+    workspaceInviteSignupEmailTemplate,
+} from '../../utils/emailTemplates';
 import { config } from '../../config';
 import { logger } from '../../utils/logger';
 
@@ -23,7 +32,7 @@ export class MembersService {
         private membersRepository: MembersRepository,
         private invitesService: InvitesService,
         @inject('PrismaClient') private prisma: PrismaClient,
-    ) { }
+    ) {}
 
     async getWorkspaceMembers(workspaceId: string) {
         return this.membersRepository.findByWorkspaceId(workspaceId);
@@ -39,7 +48,6 @@ export class MembersService {
         }
         return this.invitesService.getWorkspacePendingInvites(workspaceId);
     }
-
 
     /**
      * Decide whether `actor` may put someone in `targetRole`.
@@ -60,8 +68,9 @@ export class MembersService {
         actorUserId: string,
         targetRole: WorkspaceRole,
         currentTargetRole?: WorkspaceRole,
+        db: Prisma.TransactionClient | PrismaClient = this.prisma,
     ): Promise<void> {
-        const workspace = await this.prisma.workspace.findUnique({
+        const workspace = await db.workspace.findUnique({
             where: { id: workspaceId },
             select: { ownerId: true },
         });
@@ -70,17 +79,20 @@ export class MembersService {
             workspace?.ownerId === actorUserId
                 ? WorkspaceRole.OWNER
                 : ((
-                    await this.prisma.workspaceMember.findUnique({
-                        where: { workspaceId_userId: { workspaceId, userId: actorUserId } },
-                        select: { role: true },
-                    })
-                )?.role as WorkspaceRole);
+                      await db.workspaceMember.findUnique({
+                          where: { workspaceId_userId: { workspaceId, userId: actorUserId } },
+                          select: { role: true },
+                      })
+                  )?.role as WorkspaceRole);
 
         if (!actorRole) {
             throw new AuthorizationError('You are not a member of this workspace');
         }
 
-        const canManageAnyone = hasWorkspacePermission(actorRole, WorkspacePermission.MANAGE_MEMBERS);
+        const canManageAnyone = hasWorkspacePermission(
+            actorRole,
+            WorkspacePermission.MANAGE_MEMBERS,
+        );
         const canManageSubAccountants = hasWorkspacePermission(
             actorRole,
             WorkspacePermission.MANAGE_SUB_ACCOUNTANTS,
@@ -146,77 +158,125 @@ export class MembersService {
         // keeping it, or taking someone off stays possible with ticketing off,
         // so a workspace can always clean up after switching the module off.
         if (nextTag === 'TICKETING' && currentTag !== 'TICKETING') {
-            await assertWorkspaceFeature(workspaceId, 'TICKETING', actorUserId, { db: this.prisma });
+            await assertWorkspaceFeature(workspaceId, 'TICKETING', actorUserId, {
+                db: this.prisma,
+            });
         }
     }
 
     async inviteMember(workspaceId: string, invitedByUserId: string, dto: InviteMemberDto) {
-        // Get workspace details for the email
-        const workspace = await this.prisma.workspace.findUnique({
-            where: { id: workspaceId },
-            select: { name: true, type: true },
-        });
-
-        if (!workspace) {
-            throw new NotFoundError('Workspace');
-        }
-
-        if (workspace.type === 'PERSONAL') {
-            throw new AppError(
-                'Cannot invite members to a personal workspace. Only business workspaces support invitations.',
-                400,
-                'INVALID_OPERATION'
-            );
-        }
-
-        await this.assertCanAssignRole(workspaceId, invitedByUserId, dto.role as WorkspaceRole);
-
-        // Get inviter details for the email
-        const inviter = await this.prisma.user.findUnique({
-            where: { id: invitedByUserId },
-            select: { firstName: true, lastName: true },
-        });
-
-        const inviterName = inviter
-            ? `${inviter.firstName} ${inviter.lastName}`
-            : 'A team member';
-
         const normalizedEmail = dto.email.trim().toLowerCase();
 
-        // Find user by email
-        const targetUser = await this.prisma.user.findFirst({
-            where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
-        });
+        const { invite, workspace, inviterName, targetUser } = await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                // Acquire the same (workspace, email) advisory lock used by accept/decline/cancel
+                // so concurrent re-invites and acceptances serialize cleanly (zero 500s, zero stale-role joins).
+                await lockWorkspaceInviteEmail(tx, workspaceId, normalizedEmail);
 
-        if (targetUser) {
-            if (!targetUser.isActive) {
-                throw new AppError('Cannot invite deactivated user', 400, 'INVALID_OPERATION');
-            }
+                const workspace = await tx.workspace.findUnique({
+                    where: { id: workspaceId },
+                    select: { name: true, type: true },
+                });
 
-            // Check if already a member
-            const existing = await this.membersRepository.findByWorkspaceAndUser(workspaceId, targetUser.id);
-            if (existing) {
-                throw new ConflictError('User is already a member of this workspace');
-            }
-        }
+                if (!workspace) {
+                    throw new NotFoundError('Workspace');
+                }
 
-        const invite = await this.invitesService.createPendingInvite({
-            email: normalizedEmail,
-            workspaceId,
-            role: dto.role as any,
-            invitedById: invitedByUserId,
-        });
+                if (workspace.type === 'PERSONAL') {
+                    throw new AppError(
+                        'Cannot invite members to a personal workspace. Only business workspaces support invitations.',
+                        400,
+                        'INVALID_OPERATION',
+                    );
+                }
 
-        await this.prisma.auditLog.create({
-            data: {
-                userId: invitedByUserId,
-                workspaceId,
-                action: AuditAction.MEMBER_INVITED,
-                resource: 'pending_invite',
-                resourceId: invite.id,
-                details: { invitedEmail: normalizedEmail, role: dto.role, pending: true } as any,
+                await this.assertCanAssignRole(
+                    workspaceId,
+                    invitedByUserId,
+                    dto.role as WorkspaceRole,
+                    undefined,
+                    tx,
+                );
+
+                // Verify role authority over any existing unexpired pending invite INSIDE the lock.
+                const existingInvites = await tx.pendingInvite.findMany({
+                    where: {
+                        workspaceId,
+                        email: { equals: normalizedEmail, mode: 'insensitive' },
+                        expiresAt: { gte: new Date() },
+                    },
+                    select: { id: true, role: true },
+                });
+                for (const existingInvite of existingInvites) {
+                    await this.assertCanAssignRole(
+                        workspaceId,
+                        invitedByUserId,
+                        dto.role as WorkspaceRole,
+                        existingInvite.role as WorkspaceRole,
+                        tx,
+                    );
+                }
+
+                const inviter = await tx.user.findUnique({
+                    where: { id: invitedByUserId },
+                    select: { firstName: true, lastName: true },
+                });
+                const inviterName = inviter
+                    ? `${inviter.firstName} ${inviter.lastName}`
+                    : 'A team member';
+
+                const targetUser = await tx.user.findFirst({
+                    where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+                });
+
+                if (targetUser) {
+                    if (!targetUser.isActive) {
+                        throw new AppError(
+                            'Cannot invite deactivated user',
+                            400,
+                            'INVALID_OPERATION',
+                        );
+                    }
+
+                    // Check membership INSIDE the lock so an acceptance that just committed
+                    // refuses the re-invite with 409 instead of minting a stale invite.
+                    const existing = await tx.workspaceMember.findUnique({
+                        where: {
+                            workspaceId_userId: { workspaceId, userId: targetUser.id },
+                        },
+                    });
+                    if (existing) {
+                        throw new ConflictError('User is already a member of this workspace');
+                    }
+                }
+
+                const invite = await this.invitesService.upsertPendingInviteInTx(tx, {
+                    email: normalizedEmail,
+                    workspaceId,
+                    role: dto.role as any,
+                    invitedById: invitedByUserId,
+                });
+
+                await tx.auditLog.create({
+                    data: {
+                        userId: invitedByUserId,
+                        workspaceId,
+                        action: AuditAction.MEMBER_INVITED,
+                        resource: 'pending_invite',
+                        resourceId: invite.id,
+                        details: {
+                            invitedEmail: normalizedEmail,
+                            role: dto.role,
+                            pending: true,
+                        } as any,
+                    },
+                });
+
+                return { invite, workspace, inviterName, targetUser };
             },
-        });
+            { label: 'member-invite' },
+        );
 
         if (targetUser) {
             // Send "you have a new invite" email
@@ -230,7 +290,12 @@ export class MembersService {
                     dto.role,
                     invite.expiresAt,
                 ),
-            }).catch((err) => logger.error('Failed to send workspace invite email', { email: normalizedEmail, err }));
+            }).catch((err) =>
+                logger.error('Failed to send workspace invite email', {
+                    email: normalizedEmail,
+                    err,
+                }),
+            );
         } else {
             // Send "sign up to join" email
             sendEmail({
@@ -243,10 +308,86 @@ export class MembersService {
                     dto.role,
                     invite.expiresAt,
                 ),
-            }).catch((err) => logger.error('Failed to send workspace invite signup email', { email: normalizedEmail, err }));
+            }).catch((err) =>
+                logger.error('Failed to send workspace invite signup email', {
+                    email: normalizedEmail,
+                    err,
+                }),
+            );
         }
 
         return { invite, status: 'pending' as const };
+    }
+
+    async cancelPendingInvite(workspaceId: string, inviteId: string, actorUserId: string) {
+        const preview = await this.prisma.pendingInvite.findFirst({
+            where: { id: inviteId, workspaceId },
+            select: { email: true },
+        });
+        if (!preview) {
+            // Still verify workspace type for clearer 400 vs 404 on personal workspaces.
+            const ws = await this.prisma.workspace.findUnique({
+                where: { id: workspaceId },
+                select: { type: true },
+            });
+            if (!ws) throw new NotFoundError('Workspace');
+            if (ws.type === 'PERSONAL') {
+                throw new AppError(
+                    'Personal workspaces do not have team invitations.',
+                    400,
+                    'INVALID_OPERATION',
+                );
+            }
+            throw new NotFoundError('Invitation');
+        }
+
+        return withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                await lockWorkspaceInviteEmail(tx, workspaceId, preview.email);
+
+                const workspace = await tx.workspace.findUnique({
+                    where: { id: workspaceId },
+                    select: { type: true },
+                });
+                if (!workspace) {
+                    throw new NotFoundError('Workspace');
+                }
+                if (workspace.type === 'PERSONAL') {
+                    throw new AppError(
+                        'Personal workspaces do not have team invitations.',
+                        400,
+                        'INVALID_OPERATION',
+                    );
+                }
+
+                const invite = await tx.pendingInvite.findFirst({
+                    where: { id: inviteId, workspaceId },
+                    select: { id: true, role: true },
+                });
+                if (!invite) {
+                    throw new NotFoundError('Invitation');
+                }
+
+                // Caller must hold authority over the invited role so HR/Accountant
+                // cannot cancel an Owner or Admin's higher-privilege invitation.
+                await this.assertCanAssignRole(
+                    workspaceId,
+                    actorUserId,
+                    invite.role as WorkspaceRole,
+                    invite.role as WorkspaceRole,
+                    tx,
+                );
+
+                return this.invitesService.cancelWorkspaceInviteInTx(
+                    tx,
+                    workspaceId,
+                    inviteId,
+                    actorUserId,
+                );
+            },
+            { label: 'member-cancel-invite' },
+        );
     }
 
     async getImportableMembers(targetWorkspaceId: string, currentUserId: string) {
@@ -300,10 +441,11 @@ export class MembersService {
         // 4. Group by workspace, filtering out those already in target
         const importableByWorkspace = otherWorkspaces.map((ow) => {
             const members = possibleMembers
-                .filter((pm) => 
-                    pm.workspaceId === ow.workspaceId 
-                    && pm.userId !== currentUserId 
-                    && !targetUserIds.has(pm.userId)
+                .filter(
+                    (pm) =>
+                        pm.workspaceId === ow.workspaceId &&
+                        pm.userId !== currentUserId &&
+                        !targetUserIds.has(pm.userId),
                 )
                 .map((pm) => ({
                     userId: pm.user.id,
@@ -327,7 +469,11 @@ export class MembersService {
 
     async importMembers(targetWorkspaceId: string, importingUserId: string, dto: ImportMembersDto) {
         if (targetWorkspaceId === dto.sourceWorkspaceId) {
-            throw new AppError('Source and target workspaces must be different', 400, 'INVALID_OPERATION');
+            throw new AppError(
+                'Source and target workspaces must be different',
+                400,
+                'INVALID_OPERATION',
+            );
         }
 
         const targetWorkspace = await this.prisma.workspace.findUnique({
@@ -355,7 +501,9 @@ export class MembersService {
         });
 
         if (!sourceMembership || sourceMembership.role !== 'OWNER') {
-            throw new AuthorizationError('You must be the OWNER of the source workspace to import its members');
+            throw new AuthorizationError(
+                'You must be the OWNER of the source workspace to import its members',
+            );
         }
 
         const targetMembership = await this.prisma.workspaceMember.findUnique({
@@ -368,10 +516,12 @@ export class MembersService {
         });
 
         if (!targetMembership || targetMembership.role !== 'OWNER') {
-            throw new AuthorizationError('You must be the OWNER of the target workspace to import members');
+            throw new AuthorizationError(
+                'You must be the OWNER of the target workspace to import members',
+            );
         }
 
-        const userIdsToImport = dto.members.map(m => m.userId);
+        const userIdsToImport = dto.members.map((m) => m.userId);
 
         const validSourceMembers = await this.prisma.workspaceMember.findMany({
             where: {
@@ -380,7 +530,7 @@ export class MembersService {
             },
         });
 
-        const validSourceUserIds = new Set(validSourceMembers.map(m => m.userId));
+        const validSourceUserIds = new Set(validSourceMembers.map((m) => m.userId));
 
         const existingTargetMembers = await this.prisma.workspaceMember.findMany({
             where: {
@@ -389,45 +539,91 @@ export class MembersService {
             },
         });
 
-        const existingTargetUserIds = new Set(existingTargetMembers.map(m => m.userId));
+        const existingTargetUserIds = new Set(existingTargetMembers.map((m) => m.userId));
 
-        const newMembersToImport = dto.members.filter(m => 
-            validSourceUserIds.has(m.userId) && !existingTargetUserIds.has(m.userId)
+        const newMembersToImport = dto.members.filter(
+            (m) => validSourceUserIds.has(m.userId) && !existingTargetUserIds.has(m.userId),
         );
 
         if (newMembersToImport.length === 0) {
             return { importedCount: 0, message: 'No new valid members found to import' };
         }
 
-        const importedMembers = await this.prisma.$transaction(async (tx) => {
-            const added = [];
-            for (const m of newMembersToImport) {
-                const newMember = await tx.workspaceMember.create({
-                    data: {
-                        workspaceId: targetWorkspaceId,
-                        userId: m.userId,
-                        role: m.role,
-                    },
-                });
-                added.push(newMember);
-
-                await tx.auditLog.create({
-                    data: {
-                        userId: importingUserId,
-                        workspaceId: targetWorkspaceId,
-                        action: AuditAction.MEMBER_IMPORTED,
-                        resource: 'workspace_member',
-                        resourceId: newMember.id,
-                        details: {
-                            sourceWorkspaceId: dto.sourceWorkspaceId,
-                            importedUserId: m.userId,
-                            role: m.role,
-                        } as any,
-                    },
-                });
-            }
-            return added;
+        const userEmails = await this.prisma.user.findMany({
+            where: { id: { in: newMembersToImport.map((m) => m.userId) } },
+            select: { id: true, email: true },
         });
+        const emailByUserId = new Map(userEmails.map((u) => [u.id, u.email.trim().toLowerCase()]));
+
+        // Sort deterministically by normalized email so advisory locks are always
+        // acquired in one canonical order across concurrent imports and invites.
+        const sortedMembersToImport = [...newMembersToImport].sort((a, b) =>
+            (emailByUserId.get(a.userId) ?? '').localeCompare(emailByUserId.get(b.userId) ?? ''),
+        );
+
+        const importedMembers = await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                for (const m of sortedMembersToImport) {
+                    const email = emailByUserId.get(m.userId);
+                    if (email) {
+                        await lockWorkspaceInviteEmail(tx, targetWorkspaceId, email);
+                    }
+                }
+
+                const added = [];
+                for (const m of sortedMembersToImport) {
+                    const already = await tx.workspaceMember.findUnique({
+                        where: {
+                            workspaceId_userId: {
+                                workspaceId: targetWorkspaceId,
+                                userId: m.userId,
+                            },
+                        },
+                        select: { id: true },
+                    });
+                    if (already) continue;
+
+                    const newMember = await tx.workspaceMember.create({
+                        data: {
+                            workspaceId: targetWorkspaceId,
+                            userId: m.userId,
+                            role: m.role,
+                        },
+                    });
+                    added.push(newMember);
+
+                    // Clear any open pending invitation for this imported user so a
+                    // stale Admin invite cannot survive removal and re-grant access.
+                    const email = emailByUserId.get(m.userId);
+                    if (email) {
+                        await tx.pendingInvite.deleteMany({
+                            where: {
+                                workspaceId: targetWorkspaceId,
+                                email: { equals: email, mode: 'insensitive' },
+                            },
+                        });
+                    }
+
+                    await tx.auditLog.create({
+                        data: {
+                            userId: importingUserId,
+                            workspaceId: targetWorkspaceId,
+                            action: AuditAction.MEMBER_IMPORTED,
+                            resource: 'workspace_member',
+                            resourceId: newMember.id,
+                            details: {
+                                sourceWorkspaceId: dto.sourceWorkspaceId,
+                                importedUserId: m.userId,
+                                role: m.role,
+                            } as any,
+                        },
+                    });
+                }
+                return added;
+            },
+            { label: 'member-import' },
+        );
 
         return {
             importedCount: importedMembers.length,
@@ -440,15 +636,22 @@ export class MembersService {
         workspaceId: string,
         targetUserId: string,
         updatedByUserId: string,
-        dto: UpdateMemberRoleDto
+        dto: UpdateMemberRoleDto,
     ) {
-        const membership = await this.membersRepository.findByWorkspaceAndUser(workspaceId, targetUserId);
+        const membership = await this.membersRepository.findByWorkspaceAndUser(
+            workspaceId,
+            targetUserId,
+        );
         if (!membership) {
             throw new NotFoundError('Workspace member');
         }
 
         if (membership.role === 'OWNER') {
-            throw new AppError('Cannot change the role of workspace owner', 400, 'INVALID_OPERATION');
+            throw new AppError(
+                'Cannot change the role of workspace owner',
+                400,
+                'INVALID_OPERATION',
+            );
         }
 
         const oldRole = membership.role as WorkspaceRole;
@@ -470,12 +673,7 @@ export class MembersService {
             // Retagging someone still requires authority over the role they
             // hold — otherwise HR could relabel an admin.
             await this.assertCanAssignRole(workspaceId, updatedByUserId, oldRole, oldRole);
-            await this.assertCanAssignStaffTag(
-                workspaceId,
-                updatedByUserId,
-                dto.staffTag,
-                oldTag,
-            );
+            await this.assertCanAssignStaffTag(workspaceId, updatedByUserId, dto.staffTag, oldTag);
         }
 
         const updated = await this.membersRepository.updateMembership(workspaceId, targetUserId, {
@@ -504,7 +702,11 @@ export class MembersService {
                     action: AuditAction.MEMBER_STAFF_TAG_CHANGED,
                     resource: 'workspace_member',
                     resourceId: membership.id,
-                    details: { oldStaffTag: oldTag, newStaffTag: dto.staffTag, targetUserId } as any,
+                    details: {
+                        oldStaffTag: oldTag,
+                        newStaffTag: dto.staffTag,
+                        targetUserId,
+                    } as any,
                 },
             });
         }
@@ -513,7 +715,10 @@ export class MembersService {
     }
 
     async removeMember(workspaceId: string, targetUserId: string, removedByUserId: string) {
-        const membership = await this.membersRepository.findByWorkspaceAndUser(workspaceId, targetUserId);
+        const membership = await this.membersRepository.findByWorkspaceAndUser(
+            workspaceId,
+            targetUserId,
+        );
         if (!membership) {
             throw new NotFoundError('Workspace member');
         }
@@ -558,11 +763,15 @@ export class MembersService {
                         clockOut: closedAt,
                         totalMinutes: Math.max(
                             0,
-                            Math.floor((closedAt.getTime() - openSession.clockIn.getTime()) / 60_000),
+                            Math.floor(
+                                (closedAt.getTime() - openSession.clockIn.getTime()) / 60_000,
+                            ),
                         ),
                         workedMinutes: Math.max(
                             0,
-                            Math.floor((closedAt.getTime() - openSession.clockIn.getTime()) / 60_000),
+                            Math.floor(
+                                (closedAt.getTime() - openSession.clockIn.getTime()) / 60_000,
+                            ),
                         ),
                         status: WorkSessionStatus.ADMIN_CLOSED,
                         // Presence exists only while a session is open; the

@@ -54,6 +54,24 @@ export class MembersController {
         }
     }
 
+    async cancelPendingInvite(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+        try {
+            const result = await this.membersService.cancelPendingInvite(
+                req.params.workspaceId as string,
+                req.params.inviteId as string,
+                req.user.userId,
+            );
+
+            res.status(StatusCodes.OK).json({
+                success: true,
+                message: 'Invitation cancelled successfully',
+                data: result,
+            });
+        } catch (error) {
+            next(error);
+        }
+    }
+
     async importMembers(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
         try {
             const result = await this.membersService.importMembers(

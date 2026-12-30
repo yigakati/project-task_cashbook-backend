@@ -4,7 +4,12 @@ import { MembersController } from './members.controller';
 import { authenticate } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import { requireWorkspaceMember } from '../../middlewares/authorize';
-import { inviteMemberSchema, updateMemberRoleSchema, importMembersSchema } from './members.dto';
+import {
+    inviteMemberSchema,
+    updateMemberRoleSchema,
+    importMembersSchema,
+    workspaceInviteIdParamSchema,
+} from './members.dto';
 import { WorkspacePermission } from '../../core/types/workspace-permissions';
 
 /**
@@ -38,6 +43,14 @@ router.get(
     '/invites/pending',
     requireWorkspaceMember(MANAGE_PEOPLE) as any,
     membersController.getPendingInvites.bind(membersController) as any
+);
+
+// Cancel a pending invite for the workspace
+router.delete(
+    '/invites/:inviteId',
+    requireWorkspaceMember(MANAGE_PEOPLE) as any,
+    validate(workspaceInviteIdParamSchema, 'params'),
+    membersController.cancelPendingInvite.bind(membersController) as any
 );
 
 // Get importable members from other workspaces

@@ -49,6 +49,7 @@ export default defineConfig({
                         'src/core/features/feature-toggle.unit.test.ts',
                         'src/core/features/auto-unlock.unit.test.ts',
                         'src/modules/platform/platform-analytics.unit.test.ts',
+                        'src/utils/emailTemplates.unit.test.ts',
                     ],
                     coverage: {
                         provider: 'v8',
@@ -83,6 +84,7 @@ export default defineConfig({
                         'src/core/features/feature-toggle.unit.test.ts',
                         'src/core/features/auto-unlock.unit.test.ts',
                         'src/modules/platform/platform-analytics.unit.test.ts',
+                        'src/utils/emailTemplates.unit.test.ts',
                     ],
                     globalSetup: ['src/test/global-setup.ts'],
                     setupFiles: ['src/test/setup.ts'],
