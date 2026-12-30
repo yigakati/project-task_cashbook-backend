@@ -9,6 +9,7 @@ import { AuditAction } from '../../core/types';
 import { withFinancialTransaction } from '../../core/db/transaction';
 import { assertCounterpartyFeature } from '../../core/features/feature-access';
 import { NotificationsService } from '../notifications/notifications.service';
+import { resolveRecipientNotificationWorkspaceId } from '../housing/housing-access';
 import { InventoryService } from './inventory.service';
 import {
     CreateRentalAgreementDto, RespondRentalAgreementDto, RentalAgreementQueryDto,
@@ -162,16 +163,22 @@ export class RentalAgreementsService {
             return created;
         });
 
-        NotificationsService.dispatch({
-            type: NotificationType.RENTAL_AGREEMENT_RECEIVED,
-            userId: borrower.id,
-            workspaceId: lenderWorkspaceId,
-            title: 'Rental contract for you',
-            body: `${qty} × ${item.name} is being rented to you — review the terms and accept to receive it`,
-            entityType: NotificationEntityType.RENTAL_AGREEMENT,
-            entityId: agreement.id,
-            groupKey: `rental-agreement:${agreement.id}`,
-        });
+        const recipientNotificationWorkspaceId = await resolveRecipientNotificationWorkspaceId(
+            this.prisma,
+            borrower.id,
+        );
+        if (recipientNotificationWorkspaceId) {
+            NotificationsService.dispatch({
+                type: NotificationType.RENTAL_AGREEMENT_RECEIVED,
+                userId: borrower.id,
+                workspaceId: recipientNotificationWorkspaceId,
+                title: 'Rental contract for you',
+                body: `${qty} × ${item.name} is being rented to you — review the terms and accept to receive it`,
+                entityType: NotificationEntityType.RENTAL_AGREEMENT,
+                entityId: agreement.id,
+                groupKey: `rental-agreement:${agreement.id}`,
+            });
+        }
 
         return this.getForUser(agreement.id, userId);
     }
@@ -434,16 +441,22 @@ export class RentalAgreementsService {
             throw new AppError('This agreement is no longer pending', 400, 'INVALID_STATUS');
         }
 
-        NotificationsService.dispatch({
-            type: NotificationType.RENTAL_AGREEMENT_DECIDED,
-            userId: agreement.borrowerUserId,
-            workspaceId: agreement.lenderWorkspaceId,
-            title: 'Rental agreement cancelled',
-            body: 'The rental contract offered to you was withdrawn by its lender',
-            entityType: NotificationEntityType.RENTAL_AGREEMENT,
-            entityId: agreementId,
-            groupKey: `rental-agreement:${agreementId}:decided`,
-        });
+        const recipientNotificationWorkspaceId = await resolveRecipientNotificationWorkspaceId(
+            this.prisma,
+            agreement.borrowerUserId,
+        );
+        if (recipientNotificationWorkspaceId) {
+            NotificationsService.dispatch({
+                type: NotificationType.RENTAL_AGREEMENT_DECIDED,
+                userId: agreement.borrowerUserId,
+                workspaceId: recipientNotificationWorkspaceId,
+                title: 'Rental agreement cancelled',
+                body: 'The rental contract offered to you was withdrawn by its lender',
+                entityType: NotificationEntityType.RENTAL_AGREEMENT,
+                entityId: agreementId,
+                groupKey: `rental-agreement:${agreementId}:decided`,
+            });
+        }
 
         return this.prisma.rentalAgreement.findUniqueOrThrow({ where: { id: agreementId } });
     }

@@ -20,6 +20,7 @@ import {
 import { assertCounterpartyFeature } from '../../core/features/feature-access';
 import { WORKSPACE_FEATURE_RESOLVE_SELECT } from '../../core/features/feature-resolver.service';
 import { NotificationsService, NotificationJobData } from '../notifications/notifications.service';
+import { resolveRecipientNotificationWorkspaceId } from '../housing/housing-access';
 import {
     CreatePeerLinkDto,
     RespondPeerLinkDto,
@@ -138,16 +139,22 @@ export class PeerLinksService {
             return created;
         });
 
-        NotificationsService.dispatch({
-            type: NotificationType.PEER_LINK_RECEIVED,
-            userId: counterparty.id,
-            workspaceId: cashbook.workspaceId,
-            title: 'New Peer Link request',
-            body: `You've been asked to confirm a loan agreement: "${dto.title}"`,
-            entityType: NotificationEntityType.PEER_LINK,
-            entityId: peerLink.id,
-            groupKey: `peer-link:${peerLink.id}`,
-        });
+        const recipientNotificationWorkspaceId = await resolveRecipientNotificationWorkspaceId(
+            this.prisma,
+            counterparty.id,
+        );
+        if (recipientNotificationWorkspaceId) {
+            NotificationsService.dispatch({
+                type: NotificationType.PEER_LINK_RECEIVED,
+                userId: counterparty.id,
+                workspaceId: recipientNotificationWorkspaceId,
+                title: 'New Peer Link request',
+                body: `You've been asked to confirm a loan agreement: "${dto.title}"`,
+                entityType: NotificationEntityType.PEER_LINK,
+                entityId: peerLink.id,
+                groupKey: `peer-link:${peerLink.id}`,
+            });
+        }
 
         return this.getPeerLinkForUser(peerLink.id, userId);
     }
@@ -439,16 +446,22 @@ export class PeerLinksService {
             throw error;
         });
 
-        NotificationsService.dispatch({
-            type: NotificationType.PEER_LINK_DECIDED,
-            userId: link.counterpartyUserId,
-            workspaceId: link.initiatorWorkspaceId,
-            title: 'Peer Link cancelled',
-            body: `The loan agreement "${link.title}" was withdrawn by its sender`,
-            entityType: NotificationEntityType.PEER_LINK,
-            entityId: link.id,
-            groupKey: `peer-link:${link.id}:decided`,
-        });
+        const recipientNotificationWorkspaceId = await resolveRecipientNotificationWorkspaceId(
+            this.prisma,
+            link.counterpartyUserId,
+        );
+        if (recipientNotificationWorkspaceId) {
+            NotificationsService.dispatch({
+                type: NotificationType.PEER_LINK_DECIDED,
+                userId: link.counterpartyUserId,
+                workspaceId: recipientNotificationWorkspaceId,
+                title: 'Peer Link cancelled',
+                body: `The loan agreement "${link.title}" was withdrawn by its sender`,
+                entityType: NotificationEntityType.PEER_LINK,
+                entityId: link.id,
+                groupKey: `peer-link:${link.id}:decided`,
+            });
+        }
 
         return updated;
     }

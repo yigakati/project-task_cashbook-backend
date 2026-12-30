@@ -31,11 +31,16 @@ export async function ensureWorkspaceProfile(db: DbClient, workspaceId: string) 
     });
     if (!workspace) throw new NotFoundError('Workspace');
 
-    return db.workspaceProfile.create({
-        data: {
-            workspaceId,
-            displayName: workspace.name,
-            email: workspace.owner?.email ?? null,
-        },
+    await db.workspaceProfile.createMany({
+        data: [
+            {
+                workspaceId,
+                displayName: workspace.name,
+                email: workspace.owner?.email ?? null,
+            },
+        ],
+        skipDuplicates: true,
     });
+
+    return db.workspaceProfile.findUniqueOrThrow({ where: { workspaceId } });
 }

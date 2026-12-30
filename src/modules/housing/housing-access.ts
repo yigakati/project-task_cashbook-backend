@@ -83,6 +83,46 @@ export async function rentBook(
     }
     return book;
 }
+/**
+ * Resolve a workspace the recipient can actually open for person-scoped
+ * notifications (their Personal workspace by default, falling back to their
+ * earliest active owned workspace). The sender's/landlord's workspace must
+ * never be used as a recipient's notification inbox.
+ */
+export async function resolveRecipientNotificationWorkspaceId(
+    tx: Prisma.TransactionClient,
+    userId: string | null,
+    preferredWorkspaceId?: string,
+): Promise<string | null> {
+    if (
+        !userId ||
+        !(await tx.user.findFirst({
+            where: { id: userId, isActive: true, deletedAt: null },
+            select: { id: true },
+        }))
+    )
+        return null;
+    const workspace = preferredWorkspaceId
+        ? await tx.workspace.findFirst({
+              where: {
+                  id: preferredWorkspaceId,
+                  isActive: true,
+                  OR: [{ ownerId: userId }, { type: 'BUSINESS', members: { some: { userId } } }],
+              },
+              select: { id: true },
+          })
+        : ((await tx.workspace.findFirst({
+              where: { ownerId: userId, type: 'PERSONAL', isActive: true },
+              select: { id: true },
+          })) ??
+          (await tx.workspace.findFirst({
+              where: { ownerId: userId, isActive: true },
+              orderBy: { createdAt: 'asc' },
+              select: { id: true },
+          })));
+    return workspace?.id ?? null;
+}
+
 /** Tenant notifications belong to a workspace the tenant can actually open.
  * The landlord's workspace must never be used as their notification inbox. */
 export async function rentalNotify(
@@ -98,33 +138,16 @@ export async function rentalNotify(
     },
     preferredWorkspaceId?: string,
 ) {
-    if (
-        !userId ||
-        !(await tx.user.findFirst({
-            where: { id: userId, isActive: true, deletedAt: null },
-            select: { id: true },
-        }))
-    )
-        return;
-    const workspace = preferredWorkspaceId
-        ? await tx.workspace.findFirst({
-              where: {
-                  id: preferredWorkspaceId,
-                  isActive: true,
-                  OR: [{ ownerId: userId }, { type: 'BUSINESS', members: { some: { userId } } }],
-              },
-          })
-        : ((await tx.workspace.findFirst({
-              where: { ownerId: userId, type: 'PERSONAL', isActive: true },
-          })) ??
-          (await tx.workspace.findFirst({
-              where: { ownerId: userId, isActive: true },
-              orderBy: { createdAt: 'asc' },
-          })));
-    if (!workspace) return;
+    if (!userId) return;
+    const workspaceId = await resolveRecipientNotificationWorkspaceId(
+        tx,
+        userId,
+        preferredWorkspaceId,
+    );
+    if (!workspaceId) return;
     await tx.notification.upsert({
         where: { userId_type_groupKey: { userId, type: data.type, groupKey: data.groupKey } },
-        create: { userId, workspaceId: workspace.id, ...data },
+        create: { userId, workspaceId, ...data },
         update: {},
     });
 }
