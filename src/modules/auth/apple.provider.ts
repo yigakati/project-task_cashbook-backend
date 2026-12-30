@@ -10,6 +10,13 @@ let cachedKeys:
     { keys: crypto.webcrypto.JsonWebKey[]; expiresAt: number; fetchedAt: number } | undefined;
 
 export function appleConfiguration(client: 'web' | 'ios') {
+    if (client === 'web' && !config.APPLE_WEB_ENABLED) {
+        throw new AppError(
+            'Apple sign-in on the web is not enabled yet. Please use another sign-in method.',
+            503,
+            'APPLE_NOT_CONFIGURED',
+        );
+    }
     const clientId = client === 'ios' ? config.APPLE_IOS_CLIENT_ID : config.APPLE_WEB_CLIENT_ID;
     if (
         !clientId ||

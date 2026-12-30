@@ -14,6 +14,7 @@ and applied migrations remain unchanged. Run `npm run prisma:migrate:prod` then
 | `APPLE_PRIVATE_KEY` | Full `.p8` PEM, real newlines or literal `\n`, in a secret manager |
 | `APPLE_IOS_CLIENT_ID` | `com.odixtec.inchange`, matching the App ID and Xcode bundle ID |
 | `APPLE_WEB_CLIENT_ID` | Services ID associated with the primary iOS App ID |
+| `APPLE_WEB_ENABLED` | `false` by default (hides web Apple sign-in while keeping native iOS enabled); set `true` to enable Sign in with Apple on web |
 | `APPLE_REDIRECT_URI` | `https://inchange.odixtec.com/auth/apple-return` |
 | `APPLE_TOKEN_ENCRYPTION_KEY` | Dedicated base64-encoded 32 random bytes |
 | `MOBILE_AUTH_ENABLED` | `true` after the website's mobile sign-in page is deployed |

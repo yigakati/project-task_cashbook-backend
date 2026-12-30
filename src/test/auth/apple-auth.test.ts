@@ -71,6 +71,7 @@ beforeEach(async () => {
         APPLE_PRIVATE_KEY: ec.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
         APPLE_TOKEN_ENCRYPTION_KEY: crypto.randomBytes(32).toString('base64'),
         APPLE_WEB_CLIENT_ID: 'com.odixtec.inchange.web',
+        APPLE_WEB_ENABLED: true,
         APPLE_REDIRECT_URI: 'https://inchange.odixtec.com/auth/apple-return',
         MOBILE_AUTH_ENABLED: true,
     });
@@ -374,5 +375,23 @@ describe('native browser handoff', () => {
                     .send({ kind: 'apple', client: 'ios', verifier: verifier() })
             ).status,
         ).toBe(401);
+    });
+
+    it('hides web Apple sign-in when APPLE_WEB_ENABLED is false while keeping native iOS enabled', async () => {
+        config.APPLE_WEB_ENABLED = false;
+        const providers = await request(app).get('/api/v1/auth/providers');
+        expect(providers.status).toBe(200);
+        expect(providers.body.data.apple).toEqual({ web: false, ios: true });
+
+        const webChallenge = await request(app)
+            .post('/api/v1/auth/challenge')
+            .send({ kind: 'apple', client: 'web', verifier: verifier() });
+        expect(webChallenge.status).toBe(503);
+        expect(webChallenge.body.code).toBe('APPLE_NOT_CONFIGURED');
+
+        const iosChallenge = await request(app)
+            .post('/api/v1/auth/challenge')
+            .send({ kind: 'apple', client: 'ios', verifier: verifier() });
+        expect(iosChallenge.status).toBe(200);
     });
 });

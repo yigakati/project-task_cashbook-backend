@@ -21,7 +21,10 @@ const envSchema = z.object({
     BCRYPT_SALT_ROUNDS: z.coerce.number().default(12),
 
     COOKIE_DOMAIN: z.string().default(''),
-    COOKIE_SECURE: z.string().default('false').transform((val) => val === 'true'),
+    COOKIE_SECURE: z
+        .string()
+        .default('false')
+        .transform((val) => val === 'true'),
     COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).default('lax'),
 
     CORS_ORIGINS: z.string().default('http://localhost:3001'),
@@ -31,14 +34,20 @@ const envSchema = z.object({
 
     MINIO_ENDPOINT: z.string().default('localhost'),
     MINIO_PORT: z.coerce.number().default(9000),
-    MINIO_USE_SSL: z.string().default('false').transform((v) => v === 'true'),
+    MINIO_USE_SSL: z
+        .string()
+        .default('false')
+        .transform((v) => v === 'true'),
     MINIO_ACCESS_KEY: z.string().min(1, 'MINIO_ACCESS_KEY is required'),
     MINIO_SECRET_KEY: z.string().min(1, 'MINIO_SECRET_KEY is required'),
     MINIO_BUCKET: z.string().default('cashbook-attachments'),
 
     SMTP_HOST: z.string().default('smtp.gmail.com'),
     SMTP_PORT: z.coerce.number().default(587),
-    SMTP_SECURE: z.string().default('false').transform((val) => val === 'true'),
+    SMTP_SECURE: z
+        .string()
+        .default('false')
+        .transform((val) => val === 'true'),
     SMTP_USER: z.string().default(''),
     SMTP_PASS: z.string().default(''),
     EMAIL_FROM: z.string().default('noreply@cashbook.com'),
@@ -104,10 +113,16 @@ const envSchema = z.object({
      * Existing workspaces are never touched either way — only creating one
      * beyond the limit is refused.
      */
-    PLAN_LIMITS_ENFORCED: z.string().default('false').transform((v) => v === 'true'),
+    PLAN_LIMITS_ENFORCED: z
+        .string()
+        .default('false')
+        .transform((v) => v === 'true'),
 
     /** Enable invoice paid-plan selection rules when subscriptions launch. */
-    INVOICE_SUBSCRIPTIONS_ACTIVE: z.string().default('false').transform((val) => val === 'true'),
+    INVOICE_SUBSCRIPTIONS_ACTIVE: z
+        .string()
+        .default('false')
+        .transform((val) => val === 'true'),
 
     /**
      * Double-entry ledger rollout switch.
@@ -126,11 +141,21 @@ const envSchema = z.object({
     APPLE_KEY_ID: z.string().default(''),
     APPLE_PRIVATE_KEY: z.string().default(''),
     APPLE_WEB_CLIENT_ID: z.string().default(''),
+    // Gate Sign in with Apple on web/PWA/Android independently from native iOS.
+    // Default false so web/Android hide Apple while native iOS keeps it enabled
+    // for App Store Guideline 4.8 compliance.
+    APPLE_WEB_ENABLED: z
+        .string()
+        .default('false')
+        .transform((v) => v === 'true'),
     APPLE_IOS_CLIENT_ID: z.string().default('com.odixtec.inchange'),
     APPLE_REDIRECT_URI: z.string().default(''),
     // Dedicated 32-byte base64 AES key; retain it while credentials exist.
     APPLE_TOKEN_ENCRYPTION_KEY: z.string().default(''),
-    MOBILE_AUTH_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+    MOBILE_AUTH_ENABLED: z
+        .string()
+        .default('false')
+        .transform((v) => v === 'true'),
 
     /**
      * OC (OpenChat) OAuth. Names kept exactly as they already exist in this
@@ -192,7 +217,10 @@ const envSchema = z.object({
 const parsed = envSchema.safeParse(process.env);
 
 if (!parsed.success) {
-    console.error('❌ Invalid environment variables:', JSON.stringify(parsed.error.format(), null, 2));
+    console.error(
+        '❌ Invalid environment variables:',
+        JSON.stringify(parsed.error.format(), null, 2),
+    );
     process.exit(1);
 }
 
