@@ -33,23 +33,43 @@ inventory rentals. No existing rental is migrated into a housing unit.
    - **Already connected** (by `entryRecipient`): attaches the linked contact
      and sends the tenancy invitation (`PENDING`) immediately.
    - **Existing unlinked user**: creates or reuses a pending `ContactLinkRequest`
-     (14-day expiry, never shortening an ordinary 30-day contact request) and
-     sends an in-app notification plus a tenancy-contextualized connect email
-     (with verify-account wording when the account is unverified).
+     (14-day expiry, never shortening an ordinary 30-day contact request), sends
+     an in-app `CONTACT_LINK_RECEIVED` notification into the recipient's Personal
+     workspace (linking straight to **My tenancies**), and sends a
+     tenancy-contextualized email linking directly to `/my-tenancies` (with
+     verify-account wording when the account is unverified).
    - **Unregistered email**: creates or refreshes a pending `ContactLinkRequest`
      tagged `source = 'HOUSING'` (14-day expiry) and sends a tenancy-specific
      signup email naming the workspace, property and unit with a pre-filled
-     `/signup?email=...` link. Multiple units for the same address share one
-     pending request.
-   - **Automatic bridging**: when the recipient accepts the contact request in
-     **Settings → Contacts** (which displays `Tenancy · <Property> · <Unit>`
-     context badges), every active unaccepted tenancy attached to that request
-     bridges atomically (`contactId`, `tenantUserId`, `invitationStatus = 'PENDING'`),
-     dispatches a `HOUSING_INVITATION` notification + email (held while Housing
-     is globally rolled back), and offers a **Review tenancy** action. If the
-     chosen business workspace is already connected through another team member,
-     acceptance asks the tenant to use their Personal workspace so the tenancy
-     and rent receipts route directly to them.
+     `/signup?email=...&next=%2Fmy-tenancies` link. Multiple units for the same
+     address share one pending request.
+   - **One-step acceptance & Personal defaults**: pending housing contact
+     requests surface directly in **My tenancies** (with a live sidebar badge
+     driven by `portals.pendingTenancyInvites` and `portals.hasTenancies`) as
+     well as in **Settings → Contacts**, displaying every agreed amount
+     (property, unit, monthly rent, custom first/final period amounts, any
+     adjusted period charges, term dates, due day, and expiry). For
+     housing-sourced requests, accepting defaults to the recipient's active
+     **Personal workspace** (optional `workspaceId` in
+     `POST /contact-links/requests/:id/accept`) and sets new contacts to
+     **`PERSONAL`** while preserving any existing contact's saved type
+     (e.g. `CUSTOMER` or `VENDOR`) unless the tenant explicitly chooses a new
+     type via **Options**. Passing `acceptTenancies: [{ id, expectedVersion }]`
+     atomically connects the contact link and marks each reviewed tenancy
+     `ACCEPTED` inside the same transaction; editing a rent period while
+     unaccepted increments `housingTenancy.version` (plain resends preserve it)
+     so concurrent term changes return `409 TENANCY_CHANGED`, leave the
+     request `PENDING`, and refresh the open Options dialog live before the
+     tenant consents. Declining prompts for confirmation, and `/my-tenancies`
+     stays reachable with a clear empty state after declining or following an
+     expired link (unless Housing and Item rentals are both globally withdrawn).
+     Pending requests from deactivated workspaces are hidden and refused on
+     accept. Any unseen tenancy not listed in `acceptTenancies` (or a
+     connect-only acceptance) bridges to `PENDING` for separate review (held
+     while Housing is globally rolled back). If the chosen business workspace is
+     already connected through another team member, acceptance asks the tenant
+     to use their Personal workspace so the tenancy and rent receipts route
+     directly to them.
    - **Manage pending invites**: `POST .../invite/resend` refreshes the expiry
      (without shortening longer contact requests) and resends the appropriate
      signup, connect, or tenancy email; `POST .../invite/cancel` detaches the
