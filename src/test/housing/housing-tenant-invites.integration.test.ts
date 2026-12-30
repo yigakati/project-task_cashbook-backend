@@ -125,7 +125,7 @@ describe('Housing inline tenant invites & contact-link bridge', () => {
             .set('Cookie', cookieFor(tenant));
         expect(incomingRes.status).toBe(200);
         expect(incomingRes.body.data).toHaveLength(1);
-        expect(incomingRes.body.data[0].housingTenancies).toEqual([
+        expect(incomingRes.body.data[0].housingTenancies).toMatchObject([
             {
                 id: tenancyId,
                 tenantName: 'New Tenant',
@@ -274,19 +274,19 @@ describe('Housing inline tenant invites & contact-link bridge', () => {
         expect(inviteRes.status).toBe(200);
         expect(inviteRes.body.data.version).toBe(2);
 
-        // Resend refreshes expiry and increments version
+        // Plain resend refreshes expiry WITHOUT bumping tenancy.version so open tenant cards stay valid
         const resendRes = await request(app)
             .post(`/api/v1/workspaces/${biz.id}/housing/tenancies/${tenancyId}/invite/resend`)
             .set('Cookie', cookieFor(landlord))
             .send({ expectedVersion: 2 });
         expect(resendRes.status).toBe(200);
-        expect(resendRes.body.data.version).toBe(3);
+        expect(resendRes.body.data.version).toBe(2);
 
         // Cancel detaches tenancy and cancels orphaned pending ContactLinkRequest
         const cancelRes = await request(app)
             .post(`/api/v1/workspaces/${biz.id}/housing/tenancies/${tenancyId}/invite/cancel`)
             .set('Cookie', cookieFor(landlord))
-            .send({ expectedVersion: 3 });
+            .send({ expectedVersion: 2 });
         expect(cancelRes.status).toBe(200);
         expect(cancelRes.body.data.pendingContactLinkRequestId).toBeNull();
     });
@@ -919,5 +919,637 @@ describe('Housing inline tenant invites & contact-link bridge', () => {
             .set('Cookie', cookieFor(landlord))
             .send({ inviteEmail: 'late@test.local', expectedVersion: 2 });
         expect(inviteEnded.status).toBe(409);
+    });
+
+    it('defaults housing accepts to Personal workspace + PERSONAL contact, supports safe 1-step atomic accept with expectedVersion, and exposes pendingTenancyInvites in portals', async () => {
+        const landlord = await createUser({ email: 'landlord-1step@test.local' });
+        const biz = await createWorkspace(landlord.id, { name: 'One Step Estates' });
+        await addWorkspaceMember(biz.id, landlord.id, 'OWNER');
+        const { units } = await seedPropertyAndUnits(biz.id, [
+            'Unit 1S-1',
+            'Unit 1S-2',
+            'Unit 1S-3',
+            'Unit 1S-4',
+        ]);
+
+        // 1) Ordinary (non-housing) contact request still requires explicit workspaceId and inverts CUSTOMER -> VENDOR
+        const ordinaryUser = await createUser({ email: 'ordinary-contact@test.local' });
+        const ordinaryPersonal = await createPersonalWorkspace(
+            ordinaryUser.id,
+            'Ordinary Personal',
+        );
+        const ordinaryReq = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/contact-links/requests`)
+            .set('Cookie', cookieFor(landlord))
+            .send({ email: ordinaryUser.email, requestedType: 'CUSTOMER' });
+        expect(ordinaryReq.status).toBe(201);
+        const omitWsOrdinary = await request(app)
+            .post(`/api/v1/contact-links/requests/${ordinaryReq.body.data.id}/accept`)
+            .set('Cookie', cookieFor(ordinaryUser))
+            .send({});
+        expect(omitWsOrdinary.status).toBe(400);
+        const okOrdinary = await request(app)
+            .post(`/api/v1/contact-links/requests/${ordinaryReq.body.data.id}/accept`)
+            .set('Cookie', cookieFor(ordinaryUser))
+            .send({ workspaceId: ordinaryPersonal.id });
+        expect(okOrdinary.status).toBe(200);
+        expect(okOrdinary.body.data.recipientContact.type).toBe('VENDOR');
+
+        // 2) Housing-sourced invite surfaces in GET /users/me portals and rich GET /contact-links/requests/incoming
+        const tenant = await createUser({ email: 'tenant-1step@test.local' });
+        const tenantPersonal = await createPersonalWorkspace(tenant.id, 'Tenant Personal');
+        const t1 = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[0].id,
+                tenantName: 'One Step Tenant',
+                inviteEmail: tenant.email,
+                startDate: '2026-03-01',
+                monthlyRent: '1250000',
+                dueDay: 5,
+            });
+        expect(t1.status).toBe(200);
+        const reqId = t1.body.data.pendingContactLinkRequestId as string;
+
+        const meBefore = await request(app)
+            .get('/api/v1/users/me')
+            .set('Cookie', cookieFor(tenant));
+        expect(meBefore.status).toBe(200);
+        expect(meBefore.body.data.portals.hasTenancies).toBe(true);
+        expect(meBefore.body.data.portals.pendingTenancyInvites).toBe(1);
+
+        const incoming = await request(app)
+            .get('/api/v1/contact-links/requests/incoming')
+            .set('Cookie', cookieFor(tenant));
+        expect(incoming.status).toBe(200);
+        const incReq = incoming.body.data.find((r: { id: string }) => r.id === reqId);
+        expect(incReq.source).toBe('HOUSING');
+        expect(incReq.housingTenancies).toHaveLength(1);
+        expect(incReq.housingTenancies[0]).toMatchObject({
+            id: t1.body.data.id,
+            currency: 'UGX',
+            dueDay: 5,
+            version: 1,
+            unit: {
+                name: 'Unit 1S-1',
+                property: { name: 'Sunset Apartments', address: '12 Acacia Ave' },
+            },
+        });
+        expect(Number(incReq.housingTenancies[0].monthlyRent)).toBe(1250000);
+
+        // 3) Stale expectedVersion returns 409 TENANCY_CHANGED and leaves ContactLinkRequest PENDING
+        const staleAccept = await request(app)
+            .post(`/api/v1/contact-links/requests/${reqId}/accept`)
+            .set('Cookie', cookieFor(tenant))
+            .send({
+                acceptTenancies: [{ id: t1.body.data.id, expectedVersion: 99 }],
+            });
+        expect(staleAccept.status).toBe(409);
+        expect(staleAccept.body.code).toBe('TENANCY_CHANGED');
+        const stillPending = await testPrisma.contactLinkRequest.findUniqueOrThrow({
+            where: { id: reqId },
+        });
+        expect(stillPending.status).toBe('PENDING');
+
+        // 4) Attach a second unit to the same pending request; accepting ONLY unit 1 atomically
+        //    marks unit 1 ACCEPTED and leaves unseen unit 2 PENDING for separate review
+        const t2 = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[1].id,
+                tenantName: 'One Step Tenant',
+                inviteEmail: tenant.email,
+                startDate: '2026-04-01',
+                monthlyRent: '1400000',
+                dueDay: 10,
+            });
+        expect(t2.status).toBe(200);
+        expect(t2.body.data.pendingContactLinkRequestId).toBe(reqId);
+
+        // Omit workspaceId and type -> defaults to tenant's Personal workspace and PERSONAL contact!
+        const oneStep = await request(app)
+            .post(`/api/v1/contact-links/requests/${reqId}/accept`)
+            .set('Cookie', cookieFor(tenant))
+            .send({
+                acceptTenancies: [{ id: t1.body.data.id, expectedVersion: 1 }],
+            });
+        expect(oneStep.status).toBe(200);
+        expect(oneStep.body.data.recipientContact.workspaceId).toBe(tenantPersonal.id);
+        expect(oneStep.body.data.recipientContact.type).toBe('PERSONAL');
+        expect(oneStep.body.data.acceptedTenancies).toEqual([
+            { id: t1.body.data.id, propertyName: 'Sunset Apartments', unitName: 'Unit 1S-1' },
+        ]);
+        expect(oneStep.body.data.linkedTenancies).toEqual([
+            { id: t2.body.data.id, propertyName: 'Sunset Apartments', unitName: 'Unit 1S-2' },
+        ]);
+
+        const [reloadedT1, reloadedT2] = await Promise.all([
+            testPrisma.housingTenancy.findUniqueOrThrow({ where: { id: t1.body.data.id } }),
+            testPrisma.housingTenancy.findUniqueOrThrow({ where: { id: t2.body.data.id } }),
+        ]);
+        expect(reloadedT1.invitationStatus).toBe('ACCEPTED');
+        expect(reloadedT1.tenantUserId).toBe(tenant.id);
+        expect(reloadedT2.invitationStatus).toBe('PENDING');
+        expect(reloadedT2.tenantUserId).toBe(tenant.id);
+
+        // Landlord owner received decision notification for t1; tenant received review notice only for t2
+        const landlordNotice = await testPrisma.notification.findFirst({
+            where: {
+                userId: landlord.id,
+                workspaceId: biz.id,
+                type: 'HOUSING_UPDATED',
+                entityId: t1.body.data.id,
+            },
+        });
+        expect(landlordNotice).not.toBeNull();
+        const t1TenantReviewNotice = await testPrisma.notification.findFirst({
+            where: { userId: tenant.id, type: 'HOUSING_INVITATION', entityId: t1.body.data.id },
+        });
+        expect(t1TenantReviewNotice).toBeNull();
+
+        // Portals still counts the 1 remaining PENDING tenancy (t2), then drops to 0 once accepted
+        const meMid = await request(app).get('/api/v1/users/me').set('Cookie', cookieFor(tenant));
+        expect(meMid.body.data.portals.pendingTenancyInvites).toBe(1);
+
+        const acceptT2 = await request(app)
+            .post(`/api/v1/housing/tenancies/${t2.body.data.id}/accept`)
+            .set('Cookie', cookieFor(tenant));
+        expect(acceptT2.status).toBe(200);
+        const meAfter = await request(app).get('/api/v1/users/me').set('Cookie', cookieFor(tenant));
+        expect(meAfter.body.data.portals.hasTenancies).toBe(true);
+        expect(meAfter.body.data.portals.pendingTenancyInvites).toBe(0);
+
+        // 5) Explicit business workspace + VENDOR type override still works for corporate tenants
+        const corpUser = await createUser({ email: 'corp-tenant@test.local' });
+        await createPersonalWorkspace(corpUser.id, 'Corp Personal');
+        const corpBiz = await createWorkspace(corpUser.id, { name: 'Corp Tenant Ltd' });
+        await addWorkspaceMember(corpBiz.id, corpUser.id, 'OWNER');
+        const t3 = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[2].id,
+                tenantName: 'Corp Tenant Ltd',
+                inviteEmail: corpUser.email,
+                startDate: '2026-05-01',
+                monthlyRent: '3000000',
+                dueDay: 1,
+            });
+        expect(t3.status).toBe(200);
+        const corpAccept = await request(app)
+            .post(
+                `/api/v1/contact-links/requests/${t3.body.data.pendingContactLinkRequestId}/accept`,
+            )
+            .set('Cookie', cookieFor(corpUser))
+            .send({
+                workspaceId: corpBiz.id,
+                type: 'VENDOR',
+                acceptTenancies: [{ id: t3.body.data.id, expectedVersion: 1 }],
+            });
+        expect(corpAccept.status).toBe(200);
+        expect(corpAccept.body.data.recipientContact.workspaceId).toBe(corpBiz.id);
+        expect(corpAccept.body.data.recipientContact.type).toBe('VENDOR');
+        expect(corpAccept.body.data.acceptedTenancies).toHaveLength(1);
+
+        // 6) Global HOUSING rollback refuses acceptTenancies (403) and zeros pendingTenancyInvites
+        const rbUser = await createUser({ email: 'rb-1step@test.local' });
+        await createPersonalWorkspace(rbUser.id, 'RB Personal');
+        const t4 = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[3].id,
+                tenantName: 'RB Tenant',
+                inviteEmail: rbUser.email,
+                startDate: '2026-06-01',
+                monthlyRent: '900000',
+                dueDay: 1,
+            });
+        expect(t4.status).toBe(200);
+
+        await testPrisma.platformFeature.update({
+            where: { key: 'HOUSING' },
+            data: { lifecycle: 'ROLLED_BACK', statusMessage: 'Maintenance' },
+        });
+        container
+            .resolve(FeatureResolverService)
+            .invalidatePlatformFeatureCache({ broadcast: false });
+
+        try {
+            const rbPortals = await request(app)
+                .get('/api/v1/users/me')
+                .set('Cookie', cookieFor(rbUser));
+            expect(rbPortals.body.data.portals.hasTenancies).toBe(false);
+            expect(rbPortals.body.data.portals.pendingTenancyInvites).toBe(0);
+
+            const rbAccept = await request(app)
+                .post(
+                    `/api/v1/contact-links/requests/${t4.body.data.pendingContactLinkRequestId}/accept`,
+                )
+                .set('Cookie', cookieFor(rbUser))
+                .send({
+                    acceptTenancies: [{ id: t4.body.data.id, expectedVersion: 1 }],
+                });
+            expect(rbAccept.status).toBe(403);
+            expect(rbAccept.body.code).toBe('FEATURE_DISABLED');
+        } finally {
+            await testPrisma.platformFeature.update({
+                where: { key: 'HOUSING' },
+                data: { lifecycle: 'PUBLISHED', statusMessage: null },
+            });
+            container
+                .resolve(FeatureResolverService)
+                .invalidatePlatformFeatureCache({ broadcast: false });
+        }
+    });
+
+    it('exposes first/custom period amounts, bumps version on updatePeriod, preserves existing contact type, survives concurrent accepts for new landlord, and blocks inactive landlord workspaces (Issues #1, #3, #4, Minors #1, #2)', async () => {
+        const landlord = await createUser({ email: 'new-landlord-review@test.local' });
+        const biz = await createWorkspace(landlord.id, { name: 'Brand New Landlord Co' });
+        await addWorkspaceMember(biz.id, landlord.id, 'OWNER');
+        // Deliberately NO WorkspaceProfile row yet on `biz` (tests Issue #4 concurrency)
+        await testPrisma.workspaceProfile.deleteMany({ where: { workspaceId: biz.id } });
+
+        const { units } = await seedPropertyAndUnits(biz.id, [
+            'Unit C1',
+            'Unit C2',
+            'Unit C3',
+            'Unit C4',
+            'Unit Custom',
+            'Unit ExistingType',
+        ]);
+
+        // Issue #4: 4 tenants of a new landlord accepting simultaneously must ALL succeed (no P2002 500)
+        const concurrentTenants = await Promise.all(
+            [0, 1, 2, 3].map(async (i) => {
+                const u = await createUser({ email: `conc-tenant-${i}@test.local` });
+                const ws = await createPersonalWorkspace(u.id, `Conc Personal ${i}`);
+                const t = await request(app)
+                    .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+                    .set('Cookie', cookieFor(landlord))
+                    .set('Idempotency-Key', randomUUID())
+                    .send({
+                        unitId: units[i].id,
+                        tenantName: `Conc Tenant ${i}`,
+                        inviteEmail: u.email,
+                        startDate: '2026-04-01',
+                        monthlyRent: '1000000',
+                        dueDay: 1,
+                    });
+                expect(t.status).toBe(200);
+                return {
+                    user: u,
+                    personalWs: ws,
+                    tenancyId: t.body.data.id as string,
+                    requestId: t.body.data.pendingContactLinkRequestId as string,
+                };
+            }),
+        );
+
+        const concurrentResults = await Promise.all(
+            concurrentTenants.map((ct) =>
+                request(app)
+                    .post(`/api/v1/contact-links/requests/${ct.requestId}/accept`)
+                    .set('Cookie', cookieFor(ct.user))
+                    .send({
+                        acceptTenancies: [{ id: ct.tenancyId, expectedVersion: 1 }],
+                    }),
+            ),
+        );
+        expect(concurrentResults.map((r) => r.status)).toEqual([200, 200, 200, 200]);
+
+        // Issue #1 + Minor #2: custom firstPeriodAmount is returned, plain resend preserves version,
+        // and updatePeriod bumps tenancy.version while unaccepted so old expectedVersion gets 409
+        const customTenant = await createUser({ email: 'custom-amounts@test.local' });
+        await createPersonalWorkspace(customTenant.id, 'Custom Personal');
+        const customTen = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[4].id,
+                tenantName: 'Custom Tenant',
+                inviteEmail: customTenant.email,
+                startDate: '2026-04-01',
+                monthlyRent: '1000000',
+                firstPeriodAmount: '2500000',
+                dueDay: 1,
+            });
+        expect(customTen.status).toBe(200);
+        const customTenancyId = customTen.body.data.id as string;
+        const customReqId = customTen.body.data.pendingContactLinkRequestId as string;
+
+        const inc1 = await request(app)
+            .get('/api/v1/contact-links/requests/incoming')
+            .set('Cookie', cookieFor(customTenant));
+        expect(inc1.status).toBe(200);
+        const incTenancy1 = inc1.body.data[0].housingTenancies[0];
+        expect(Number(incTenancy1.firstPeriodAmount)).toBe(2500000);
+        expect(incTenancy1.customPeriods).toHaveLength(1);
+        expect(Number(incTenancy1.customPeriods[0].amount)).toBe(2500000);
+
+        // Plain resend keeps version === 1
+        const plainResend = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies/${customTenancyId}/invite/resend`)
+            .set('Cookie', cookieFor(landlord))
+            .send({ expectedVersion: 1 });
+        expect(plainResend.status).toBe(200);
+        expect(plainResend.body.data.version).toBe(1);
+
+        // Landlord raises first rent period to 3,000,000 via updatePeriod -> bumps tenancy.version to 2
+        const firstPeriod = await testPrisma.rentPeriod.findFirstOrThrow({
+            where: { tenancyId: customTenancyId },
+            orderBy: { startDate: 'asc' },
+        });
+        const adjRes = await request(app)
+            .patch(
+                `/api/v1/workspaces/${biz.id}/housing/tenancies/${customTenancyId}/periods/${firstPeriod.id}`,
+            )
+            .set('Cookie', cookieFor(landlord))
+            .send({
+                amount: '3000000',
+                dueDate: '2026-04-01',
+                reason: 'Includes security deposit',
+                expectedVersion: firstPeriod.version,
+            });
+        expect(adjRes.status).toBe(200);
+
+        // Old version 1 is now refused with 409 TENANCY_CHANGED
+        const staleAfterAdjust = await request(app)
+            .post(`/api/v1/contact-links/requests/${customReqId}/accept`)
+            .set('Cookie', cookieFor(customTenant))
+            .send({ acceptTenancies: [{ id: customTenancyId, expectedVersion: 1 }] });
+        expect(staleAfterAdjust.status).toBe(409);
+        expect(staleAfterAdjust.body.code).toBe('TENANCY_CHANGED');
+
+        // Refreshed incoming list shows 3,000,000 and version 2; accepting with version 2 succeeds
+        const inc2 = await request(app)
+            .get('/api/v1/contact-links/requests/incoming')
+            .set('Cookie', cookieFor(customTenant));
+        expect(inc2.body.data[0].housingTenancies[0].version).toBe(2);
+        expect(Number(inc2.body.data[0].housingTenancies[0].firstPeriodAmount)).toBe(3000000);
+        const freshAccept = await request(app)
+            .post(`/api/v1/contact-links/requests/${customReqId}/accept`)
+            .set('Cookie', cookieFor(customTenant))
+            .send({ acceptTenancies: [{ id: customTenancyId, expectedVersion: 2 }] });
+        expect(freshAccept.status).toBe(200);
+
+        // Issue #3: accepting without explicit `type` preserves an existing CUSTOMER contact's type
+        const invTenant = await createUser({ email: 'invoicing-tenant@test.local' });
+        const invPersonal = await createPersonalWorkspace(invTenant.id, 'Inv Personal');
+        const landlordProfile = await testPrisma.workspaceProfile.findUniqueOrThrow({
+            where: { workspaceId: biz.id },
+        });
+        const existingCustomer = await testPrisma.contact.create({
+            data: {
+                workspaceId: invPersonal.id,
+                name: 'Brand New Landlord Co',
+                email: landlordProfile.email,
+                type: 'CUSTOMER',
+            },
+        });
+        const tExisting = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[5].id,
+                tenantName: 'Inv Tenant',
+                inviteEmail: invTenant.email,
+                startDate: '2026-04-01',
+                monthlyRent: '1000000',
+                dueDay: 1,
+            });
+        expect(tExisting.status).toBe(200);
+        const keepTypeRes = await request(app)
+            .post(
+                `/api/v1/contact-links/requests/${tExisting.body.data.pendingContactLinkRequestId}/accept`,
+            )
+            .set('Cookie', cookieFor(invTenant))
+            .send({
+                acceptTenancies: [{ id: tExisting.body.data.id, expectedVersion: 1 }],
+            });
+        expect(keepTypeRes.status).toBe(200);
+        expect(keepTypeRes.body.data.recipientContact.id).toBe(existingCustomer.id);
+        expect(keepTypeRes.body.data.recipientContact.type).toBe('CUSTOMER');
+
+        // Minor #1: deactivated landlord workspace's request is hidden from incoming and refused on accept
+        const deadLandlord = await createUser({ email: 'dead-landlord@test.local' });
+        const deadBiz = await createWorkspace(deadLandlord.id, { name: 'Closed Homes' });
+        await addWorkspaceMember(deadBiz.id, deadLandlord.id, 'OWNER');
+        const { units: deadUnits } = await seedPropertyAndUnits(deadBiz.id, ['Unit Dead']);
+        const deadTenant = await createUser({ email: 'dead-tenant@test.local' });
+        await createPersonalWorkspace(deadTenant.id, 'Dead Tenant Personal');
+        const deadTen = await request(app)
+            .post(`/api/v1/workspaces/${deadBiz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(deadLandlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: deadUnits[0].id,
+                tenantName: 'Dead Tenant',
+                inviteEmail: deadTenant.email,
+                startDate: '2026-04-01',
+                monthlyRent: '1000000',
+                dueDay: 1,
+            });
+        expect(deadTen.status).toBe(200);
+        const deadReqId = deadTen.body.data.pendingContactLinkRequestId as string;
+
+        await testPrisma.workspace.update({ where: { id: deadBiz.id }, data: { isActive: false } });
+        const deadInc = await request(app)
+            .get('/api/v1/contact-links/requests/incoming')
+            .set('Cookie', cookieFor(deadTenant));
+        expect(deadInc.status).toBe(200);
+        expect(deadInc.body.data).toHaveLength(0);
+
+        const deadAccept = await request(app)
+            .post(`/api/v1/contact-links/requests/${deadReqId}/accept`)
+            .set('Cookie', cookieFor(deadTenant))
+            .send({});
+        expect(deadAccept.status).toBe(400);
+        expect(deadAccept.body.code).toBe('WORKSPACE_INACTIVE');
+    });
+
+    it('guards review-page accept with expectedVersion, delivers unique resend bell notices with cooldown, exposes due-date-only edits, and preserves landlord VENDOR contacts', async () => {
+        const landlord = await createUser({ email: 'r2-landlord@test.local' });
+        const biz = await createWorkspace(landlord.id, { name: 'R2 Estates' });
+        await addWorkspaceMember(biz.id, landlord.id, 'OWNER');
+        const { units } = await seedPropertyAndUnits(biz.id, ['Unit R1', 'Unit R2', 'Unit R3']);
+
+        // --- Minor #4: landlord's pre-existing VENDOR contact stays VENDOR on housing accept ---
+        const vendorTenant = await createUser({ email: 'r2-vendor-tenant@test.local' });
+        await createPersonalWorkspace(vendorTenant.id, 'Vendor Tenant Personal');
+        const landlordVendorContact = await testPrisma.contact.create({
+            data: {
+                workspaceId: biz.id,
+                name: 'Vendor Tenant Ltd',
+                email: vendorTenant.email,
+                type: 'VENDOR',
+            },
+        });
+        const tVendor = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[0].id,
+                tenantName: 'Vendor Tenant Ltd',
+                inviteEmail: vendorTenant.email,
+                startDate: '2026-04-01',
+                monthlyRent: '1000000',
+                dueDay: 5,
+            });
+        expect(tVendor.status).toBe(200);
+        const acceptVendor = await request(app)
+            .post(
+                `/api/v1/contact-links/requests/${tVendor.body.data.pendingContactLinkRequestId}/accept`,
+            )
+            .set('Cookie', cookieFor(vendorTenant))
+            .send({ acceptTenancies: [{ id: tVendor.body.data.id, expectedVersion: 1 }] });
+        expect(acceptVendor.status).toBe(200);
+        expect(acceptVendor.body.data.requesterContact.id).toBe(landlordVendorContact.id);
+        expect(acceptVendor.body.data.requesterContact.type).toBe('VENDOR');
+
+        // --- Must-Fix #2 + #3 + Minor #1 + Smaller Fix #5 on a connected tenant (review page flow) ---
+        // vendorTenant is now connected to biz via landlordVendorContact!
+        const tConnected = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[1].id,
+                tenantName: 'Vendor Tenant Ltd',
+                contactId: landlordVendorContact.id,
+                startDate: '2026-05-01',
+                monthlyRent: '1000000',
+                dueDay: 5,
+            });
+        expect(tConnected.status).toBe(200);
+        const connId = tConnected.body.data.id as string;
+        const initialVersion = tConnected.body.data.version as number;
+
+        // Resend keeps version unchanged AND enqueues a fresh bell notification with a unique groupKey
+        const beforeNotifCount = await testPrisma.notification.count({
+            where: { userId: vendorTenant.id, entityId: connId, type: 'HOUSING_INVITATION' },
+        });
+        const resend1 = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies/${connId}/invite/resend`)
+            .set('Cookie', cookieFor(landlord))
+            .send({ expectedVersion: initialVersion });
+        expect(resend1.status).toBe(200);
+        expect(resend1.body.data.version).toBe(initialVersion);
+        const afterNotifCount = await testPrisma.notification.count({
+            where: { userId: vendorTenant.id, entityId: connId, type: 'HOUSING_INVITATION' },
+        });
+        expect(afterNotifCount).toBe(beforeNotifCount + 1);
+
+        // Immediate double-click resend is rejected with 429 RESEND_COOLDOWN
+        const resendDoubleClick = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies/${connId}/invite/resend`)
+            .set('Cookie', cookieFor(landlord))
+            .send({ expectedVersion: initialVersion });
+        expect(resendDoubleClick.status).toBe(429);
+        expect(resendDoubleClick.body.code).toBe('RESEND_COOLDOWN');
+
+        // Due-date-only edit on period 1 keeps monthlyRent identical, bumps version, and appears in customPeriods
+        const p1 = await testPrisma.rentPeriod.findFirstOrThrow({
+            where: { tenancyId: connId },
+            orderBy: { startDate: 'asc' },
+        });
+        const dueDateEdit = await request(app)
+            .patch(`/api/v1/workspaces/${biz.id}/housing/tenancies/${connId}/periods/${p1.id}`)
+            .set('Cookie', cookieFor(landlord))
+            .send({
+                amount: '1000000',
+                dueDate: '2026-05-12',
+                reason: 'Payday shift',
+                expectedVersion: p1.version,
+            });
+        expect(dueDateEdit.status).toBe(200);
+
+        // Stale expectedVersion on review-page POST /housing/tenancies/:id/accept returns 409 TENANCY_CHANGED
+        const staleReviewAccept = await request(app)
+            .post(`/api/v1/housing/tenancies/${connId}/accept`)
+            .set('Cookie', cookieFor(vendorTenant))
+            .send({ expectedVersion: initialVersion });
+        expect(staleReviewAccept.status).toBe(409);
+        expect(staleReviewAccept.body.code).toBe('TENANCY_CHANGED');
+
+        // Tenant review detail returns updated version AND due-date-only customPeriod
+        const detailAfter = await request(app)
+            .get(`/api/v1/housing/tenancies/${connId}`)
+            .set('Cookie', cookieFor(vendorTenant));
+        expect(detailAfter.status).toBe(200);
+        expect(detailAfter.body.data.version).toBe(initialVersion + 1);
+        expect(detailAfter.body.data.customPeriods).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    amount: '1000000',
+                    adjustmentReason: 'Payday shift',
+                }),
+            ]),
+        );
+        expect(String(detailAfter.body.data.customPeriods[0].dueDate)).toContain('2026-05-12');
+
+        // Accepting with refreshed expectedVersion succeeds
+        const freshReviewAccept = await request(app)
+            .post(`/api/v1/housing/tenancies/${connId}/accept`)
+            .set('Cookie', cookieFor(vendorTenant))
+            .send({ expectedVersion: detailAfter.body.data.version });
+        expect(freshReviewAccept.status).toBe(200);
+        expect(freshReviewAccept.body.data.accepted).toBe(true);
+
+        // Due-date-only edit ALSO appears in GET /contact-links/requests/incoming customPeriods
+        const dueTenant = await createUser({ email: 'r2-due-only@test.local' });
+        await createPersonalWorkspace(dueTenant.id, 'Due Personal');
+        const tDue = await request(app)
+            .post(`/api/v1/workspaces/${biz.id}/housing/tenancies`)
+            .set('Cookie', cookieFor(landlord))
+            .set('Idempotency-Key', randomUUID())
+            .send({
+                unitId: units[2].id,
+                tenantName: 'Due Tenant',
+                inviteEmail: dueTenant.email,
+                startDate: '2026-06-01',
+                monthlyRent: '1000000',
+                dueDay: 1,
+            });
+        expect(tDue.status).toBe(200);
+        const duePeriod = await testPrisma.rentPeriod.findFirstOrThrow({
+            where: { tenancyId: tDue.body.data.id },
+            orderBy: { startDate: 'asc' },
+        });
+        await request(app)
+            .patch(
+                `/api/v1/workspaces/${biz.id}/housing/tenancies/${tDue.body.data.id}/periods/${duePeriod.id}`,
+            )
+            .set('Cookie', cookieFor(landlord))
+            .send({
+                amount: '1000000',
+                dueDate: '2026-06-15',
+                reason: 'Mid-month payday',
+                expectedVersion: duePeriod.version,
+            });
+        const incDue = await request(app)
+            .get('/api/v1/contact-links/requests/incoming')
+            .set('Cookie', cookieFor(dueTenant));
+        expect(incDue.status).toBe(200);
+        expect(incDue.body.data[0].housingTenancies[0].customPeriods).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    amount: '1000000',
+                    adjustmentReason: 'Mid-month payday',
+                }),
+            ]),
+        );
+        expect(String(incDue.body.data[0].housingTenancies[0].customPeriods[0].dueDate)).toContain(
+            '2026-06-15',
+        );
     });
 });

@@ -24,7 +24,11 @@ import {
     createUser,
     createWorkspace,
 } from '../factories';
-import { FEATURE_CATALOG, FEATURE_KEYS, type FeatureKeyId } from '../../core/features/feature-catalog';
+import {
+    FEATURE_CATALOG,
+    FEATURE_KEYS,
+    type FeatureKeyId,
+} from '../../core/features/feature-catalog';
 import { FeatureBootstrapService } from '../../core/features/feature-bootstrap.service';
 import { FeatureResolverService } from '../../core/features/feature-resolver.service';
 import { backfillWorkspaceFeatures } from '../../core/features/feature-backfill';
@@ -688,6 +692,7 @@ describe('GET /api/v1/users/me → portals', () => {
         expect(res.status).toBe(200);
         expect(res.body.data.portals).toEqual({
             hasTenancies: false,
+            pendingTenancyInvites: 0,
             hasWorkDocuments: false,
             pendingSharedEntries: 0,
             pendingPeerLinks: 0,
@@ -820,6 +825,7 @@ describe('GET /api/v1/users/me → portals', () => {
 
         expect(await portals()).toEqual({
             hasTenancies: true,
+            pendingTenancyInvites: 1,
             hasWorkDocuments: false,
             pendingSharedEntries: 1,
             pendingPeerLinks: 1,
@@ -845,6 +851,7 @@ describe('GET /api/v1/users/me → portals', () => {
         resolveService(FeatureResolverService).invalidatePlatformFeatureCache();
         expect(await portals()).toMatchObject({
             hasTenancies: false,
+            pendingTenancyInvites: 0,
             pendingPeerLinks: 0,
             pendingSharedEntries: 1,
         });

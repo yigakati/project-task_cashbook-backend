@@ -35,7 +35,9 @@ describe('emailTemplates — HTML escaping, dynamic expiry wording, and invite l
         expect(existingHtml).not.toContain('<a href="https://evil.example">');
         expect(existingHtml).not.toContain('<img src=x');
         expect(existingHtml).not.toContain('<script>');
-        expect(existingHtml).toContain('&lt;a href=&quot;https://evil.example&quot;&gt;Click Here&lt;/a&gt;');
+        expect(existingHtml).toContain(
+            '&lt;a href=&quot;https://evil.example&quot;&gt;Click Here&lt;/a&gt;',
+        );
         expect(existingHtml).toContain('&lt;b&gt;Alice&lt;/b&gt;');
         expect(existingHtml).toContain('href="https://app.inchange.test/team?tab=received"');
 
@@ -117,12 +119,13 @@ describe('emailTemplates — HTML escaping, dynamic expiry wording, and invite l
             propertyName: 'Sunset Apartments',
             unitName: 'Unit 02',
             message: null,
-            contactsUrl: 'https://app.inchange.test/settings?section=contacts',
+            contactsUrl: 'https://app.inchange.test/my-tenancies',
             expiresAt,
             needsVerification: false,
         });
         expect(verifiedHtml).not.toContain('verify your account email address first');
-        expect(verifiedHtml).toContain('Review connection request');
+        expect(verifiedHtml).toContain('Review &amp; accept tenancy');
+        expect(verifiedHtml).toContain('href="https://app.inchange.test/my-tenancies"');
 
         const assignedHtml = housingTenancyAssignedEmailTemplate({
             recipientName: 'Jane',
