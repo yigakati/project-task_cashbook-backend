@@ -54,6 +54,48 @@ export async function entryRecipient(tx: Prisma.TransactionClient, contactId: st
     return user?.id ?? null;
 }
 
+/**
+ * Find an active, non-STAFF linked contact in `workspaceId` whose authoritative
+ * `entryRecipient` is `userId`.
+ *
+ * Keeps contact lookup, housing tenancy invitation, and tenancy acceptance on
+ * the exact same signatory rule: a business connected through its owner does
+ * not match a different staff member of that business.
+ */
+export async function findLinkedContactForRecipient(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    userId: string,
+): Promise<{ contactId: string; linkId: string } | null> {
+    const candidates = await tx.contact.findMany({
+        where: {
+            workspaceId,
+            isActive: true,
+            type: { not: 'STAFF' },
+            contactLinkId: { not: null },
+            contactLink: {
+                state: 'ACTIVE',
+                request: {
+                    status: 'ACCEPTED',
+                    OR: [
+                        { requesterWorkspaceId: workspaceId, recipientUserId: userId },
+                        { recipientWorkspaceId: workspaceId, requesterUserId: userId },
+                    ],
+                },
+            },
+        },
+        select: { id: true, contactLinkId: true },
+    });
+
+    for (const candidate of candidates) {
+        if ((await entryRecipient(tx, candidate.id, workspaceId)) === userId) {
+            return { contactId: candidate.id, linkId: candidate.contactLinkId! };
+        }
+    }
+
+    return null;
+}
+
 /** Called within the source financial transaction, after its book is locked.
  * Only manual entry creation starts delivery; edits refresh existing offers or
  * deliver a newly attached contact. Accepted/declined offers never reopen. */

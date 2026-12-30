@@ -199,6 +199,24 @@ ws.post(
     handle((r) => service.invite(param(r, 'id'), param(r, 'workspaceId'), r.user.userId, r.body)),
 );
 ws.post(
+    '/tenancies/:id/invite/resend',
+    ids('id'),
+    write,
+    validate(dto.tenancyVersionSchema),
+    handle((r) =>
+        service.resendTenantInvite(param(r, 'id'), param(r, 'workspaceId'), r.user.userId, r.body),
+    ),
+);
+ws.post(
+    '/tenancies/:id/invite/cancel',
+    ids('id'),
+    write,
+    validate(dto.tenancyVersionSchema),
+    handle((r) =>
+        service.cancelTenantInvite(param(r, 'id'), param(r, 'workspaceId'), r.user.userId, r.body),
+    ),
+);
+ws.post(
     '/tenancies/:id/end',
     ids('id'),
     write,

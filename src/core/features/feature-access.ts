@@ -201,6 +201,23 @@ export async function assertCounterpartyFeature(
 }
 
 /**
+ * Whether a feature is globally withdrawn (HIDDEN or ROLLED_BACK) for this caller.
+ */
+export async function isGloballyWithdrawn(
+    key: FeatureKeyId,
+    who: FeatureActor | string,
+    db?: DbClient,
+): Promise<boolean> {
+    const actor: FeatureActor = typeof who === 'string' ? { userId: who, isSuperAdmin: false } : who;
+    const block = await resolver().globalWithdrawal(key, actor, db);
+    if (!block) return false;
+    if (typeof who === 'string' && (await isVerifiedSuperAdmin(db ?? container.resolve<PrismaClient>('PrismaClient'), who))) {
+        return false;
+    }
+    return true;
+}
+
+/**
  * Throw if a feature is globally withdrawn for this caller — person-scoped
  * routes (tenant portal, shared-entry inbox, peer-link inbox, agreements)
  * that answer to the platform kill-switch rather than any workspace toggle.

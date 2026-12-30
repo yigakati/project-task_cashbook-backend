@@ -110,11 +110,21 @@ export type PropertyPreviewInput = z.input<typeof propertyPreviewSchema>;
 export type CreatePropertyInput = z.input<typeof createPropertySchema>;
 export type BatchPreviewInput = z.infer<typeof batchPreviewSchema>;
 export type AddUnitsInput = z.infer<typeof addUnitsSchema>;
+const inviteEmailField = z
+    .string()
+    .trim()
+    .email('Enter a valid email address')
+    .max(254)
+    .transform((v) => v.toLowerCase());
+const inviteMessageField = z.string().trim().max(500).optional();
+
 export const tenancySchema = z
     .object({
         unitId: z.string().uuid(),
         tenantName: z.string().trim().min(1).max(120),
         contactId: z.string().uuid().optional(),
+        inviteEmail: inviteEmailField.optional(),
+        inviteMessage: inviteMessageField,
         startDate: dateOnly,
         endDate: dateOnly.optional(),
         monthlyRent: positiveMoney,
@@ -123,9 +133,23 @@ export const tenancySchema = z
         dueDay: z.number().int().min(1).max(31),
         notes: z.string().trim().max(2000).optional(),
     })
-    .refine((d) => !d.endDate || d.endDate > d.startDate, 'End date must be after the start date');
-export const inviteSchema = z.object({
-    contactId: z.string().uuid(),
+    .refine((d) => !d.endDate || d.endDate > d.startDate, 'End date must be after the start date')
+    .refine(
+        (d) => !(d.contactId && d.inviteEmail),
+        'Choose an existing contact or invite by email, not both',
+    );
+export const inviteSchema = z
+    .object({
+        contactId: z.string().uuid().optional(),
+        inviteEmail: inviteEmailField.optional(),
+        inviteMessage: inviteMessageField,
+        expectedVersion: z.number().int().positive(),
+    })
+    .refine(
+        (d) => Boolean(d.contactId) !== Boolean(d.inviteEmail),
+        'Choose an existing contact or provide an email address',
+    );
+export const tenancyVersionSchema = z.object({
     expectedVersion: z.number().int().positive(),
 });
 export const endTenancySchema = z.object({

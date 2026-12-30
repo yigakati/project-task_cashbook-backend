@@ -90,8 +90,8 @@ export async function rentalNotify(
     userId: string | null,
     data: {
         type: 'HOUSING_INVITATION' | 'HOUSING_UPDATED' | 'RENT_DUE' | 'RENTAL_ISSUE_UPDATED';
-        entityType: 'HOUSING_TENANCY' | 'RENTAL_ISSUE';
-        entityId: string;
+        entityType?: 'HOUSING_TENANCY' | 'RENTAL_ISSUE' | null;
+        entityId?: string | null;
         title: string;
         body: string;
         groupKey: string;

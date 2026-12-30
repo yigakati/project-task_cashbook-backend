@@ -20,8 +20,16 @@ import { hasWorkspacePermission, WorkspacePermission } from '../../core/types/wo
 import { checkProfileCompleteness } from '../workspace-profile/workspace-profile.dto';
 import { ensureWorkspaceProfile } from '../workspace-profile/workspace-profile.helpers';
 import { NotificationsService, NotificationJobData } from '../notifications/notifications.service';
+import { rentalNotify } from '../housing/housing-access';
+import { housingLabel, propertySelect } from '../housing/housing-properties.service';
+import { withFinancialTransaction } from '../../core/db/transaction';
+import { isGloballyWithdrawn } from '../../core/features/feature-access';
+import { entryRecipient, findLinkedContactForRecipient } from '../shared-entries/shared-entries.lifecycle';
 import { sendEmail } from '../../config/email';
-import { contactInviteSignupEmailTemplate } from '../../utils/emailTemplates';
+import {
+    contactInviteSignupEmailTemplate,
+    housingTenancyAssignedEmailTemplate,
+} from '../../utils/emailTemplates';
 import { config } from '../../config';
 import { logger } from '../../utils/logger';
 import {
@@ -33,6 +41,8 @@ import {
 
 /** A request nobody answers should not sit in an inbox forever. */
 const REQUEST_TTL_DAYS = 30;
+/** Expiry window for tenancy-contextualized contact invites created from Housing. */
+export const HOUSING_TENANT_INVITE_EXPIRY_DAYS = 14;
 
 /**
  * The profile fields a linked contact mirrors, and where each one lands on the
@@ -78,6 +88,23 @@ function canonicalPair(x: string, y: string): { workspaceAId: string; workspaceB
     return x < y ? { workspaceAId: x, workspaceBId: y } : { workspaceAId: y, workspaceBId: x };
 }
 
+/**
+ * Transaction-scoped advisory lock serializing contact-link request creation,
+ * updates, acceptance, decline, and cancellation for a (workspace, email) pair.
+ *
+ * Always acquired BEFORE any `contact_link_requests` or `housing_tenancies` row
+ * lock so concurrent tenancy invites, resends, cancels, and acceptances follow
+ * one strict lock order and never deadlock or collide on the pending unique index.
+ */
+export async function lockContactLinkEmail(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    email: string,
+): Promise<void> {
+    const key = `contact_link_req:${workspaceId}:${email.trim().toLowerCase()}`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+}
+
 @injectable()
 export class ContactLinksService {
     constructor(@inject('PrismaClient') private prisma: PrismaClient) { }
@@ -114,6 +141,8 @@ export class ContactLinksService {
             return { found: true as const, isSelf: true as const };
         }
 
+        const now = new Date();
+
         if (!user || !user.isActive) {
             // Not an error: "nobody here" is a normal, actionable answer. It
             // sends the caller to the two things still open to them — invite
@@ -124,6 +153,7 @@ export class ContactLinksService {
                         requesterWorkspaceId: workspaceId,
                         recipientEmail: normalized,
                         status: ContactLinkRequestStatus.PENDING,
+                        expiresAt: { gt: now },
                     },
                     select: { id: true, createdAt: true },
                 }),
@@ -145,6 +175,7 @@ export class ContactLinksService {
                     // before they signed up is still the same request.
                     recipientEmail: normalized,
                     status: ContactLinkRequestStatus.PENDING,
+                    expiresAt: { gt: now },
                 },
                 select: { id: true, createdAt: true },
             }),
@@ -177,93 +208,130 @@ export class ContactLinksService {
     ) {
         const normalized = dto.email.trim().toLowerCase();
 
-        // An invite does not require an account. Someone who has never heard
-        // of the app is exactly who this reaches: the request is filed against
-        // their address, emailed to them, and waits. Signing up later is what
-        // hands it to them to accept or decline, like any other.
-        const recipient = await this.prisma.user.findUnique({
-            where: { email: normalized },
-            select: { id: true, firstName: true, isActive: true },
-        });
+        const { request, senderName, recipient } = await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                // Share the same (workspace, email) advisory lock with Housing
+                // invites so simultaneous requests never hit a P2002 500 error.
+                await lockContactLinkEmail(tx, workspaceId, normalized);
 
-        // A deactivated account is a dead end — the address cannot be invited
-        // to sign up either, because it is already taken.
-        if (recipient && !recipient.isActive) {
-            throw new NotFoundError('No active user found with that email');
-        }
+                // An invite does not require an account. Someone who has never heard
+                // of the app is exactly who this reaches: the request is filed against
+                // their address, emailed to them, and waits. Signing up later is what
+                // hands it to them to accept or decline, like any other.
+                const recipient = await tx.user.findUnique({
+                    where: { email: normalized },
+                    select: { id: true, firstName: true, isActive: true },
+                });
 
-        // Their own address. Checked here and not only in the UI: a request to
-        // yourself could never be accepted (the workspace pair would be the
-        // same person's, and a link needs two distinct workspaces), so it
-        // would sit pending forever rather than fail honestly.
-        if (recipient && recipient.id === requesterUserId) {
-            throw new AppError(
-                'That is your own account. You cannot invite yourself as a contact.',
-                400,
-                'SELF_REQUEST',
-            );
-        }
+                // A deactivated account is a dead end — the address cannot be invited
+                // to sign up either, because it is already taken.
+                if (recipient && !recipient.isActive) {
+                    throw new NotFoundError('No active user found with that email');
+                }
 
-        if (recipient) {
-            const existingLink = await this.findActiveLinkWithUser(workspaceId, recipient.id);
-            if (existingLink) {
-                throw new ConflictError('You are already connected to this person');
-            }
-        }
+                // Their own address. Checked here and not only in the UI: a request to
+                // yourself could never be accepted (the workspace pair would be the
+                // same person's, and a link needs two distinct workspaces), so it
+                // would sit pending forever rather than fail honestly.
+                if (recipient && recipient.id === requesterUserId) {
+                    throw new AppError(
+                        'That is your own account. You cannot invite yourself as a contact.',
+                        400,
+                        'SELF_REQUEST',
+                    );
+                }
 
-        // Resolve what this connection should attach to, so an org that was
-        // already recorded by hand keeps its entries and invoices rather than
-        // gaining a second row beside them.
-        const targetContact = dto.contactId
-            ? await this.assertLinkableContact(workspaceId, dto.contactId)
-            : await this.findContactByEmail(workspaceId, normalized);
+                if (recipient) {
+                    const existingLink = await findLinkedContactForRecipient(
+                        tx,
+                        workspaceId,
+                        recipient.id,
+                    );
+                    if (existingLink) {
+                        throw new ConflictError('You are already connected to this person');
+                    }
+                }
 
-        const expiresAt = new Date(Date.now() + REQUEST_TTL_DAYS * 24 * 60 * 60 * 1000);
+                // Resolve what this connection should attach to, so an org that was
+                // already recorded by hand keeps its entries and invoices rather than
+                // gaining a second row beside them (never matching STAFF rows).
+                const targetContact = dto.contactId
+                    ? await this.assertLinkableContact(workspaceId, dto.contactId, tx)
+                    : await this.findContactByEmail(workspaceId, normalized, tx);
 
-        let request;
-        try {
-            request = await this.prisma.contactLinkRequest.create({
-                data: {
-                    requesterUserId,
-                    requesterWorkspaceId: workspaceId,
-                    requestedType: dto.requestedType as ContactType,
-                    requesterContactId: targetContact?.id ?? null,
-                    recipientEmail: normalized,
-                    recipientUserId: recipient?.id ?? null,
-                    message: dto.message,
-                    expiresAt,
-                },
-            });
-        } catch (error) {
-            // The partial unique index on (requester_workspace_id,
-            // recipient_email) WHERE status = 'PENDING' is what actually stops
-            // a double-send; this only turns it into a sentence.
-            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-                throw new ConflictError('You already have a pending request to this address');
-            }
-            throw error;
-        }
+                const now = Date.now();
+                const expiresAt = new Date(now + REQUEST_TTL_DAYS * 24 * 60 * 60 * 1000);
 
-        const workspace = await this.prisma.workspace.findUniqueOrThrow({
-            where: { id: workspaceId },
-            select: { name: true, profile: { select: { displayName: true } } },
-        });
-        const senderName = workspace.profile?.displayName || workspace.name;
+                const existingPending = await tx.contactLinkRequest.findFirst({
+                    where: {
+                        requesterWorkspaceId: workspaceId,
+                        recipientEmail: normalized,
+                        status: ContactLinkRequestStatus.PENDING,
+                    },
+                });
 
-        await this.prisma.auditLog.create({
-            data: {
-                userId: requesterUserId,
-                workspaceId,
-                action: AuditAction.CONTACT_LINK_REQUESTED,
-                resource: 'contact_link_request',
-                resourceId: request.id,
-                details: {
-                    recipientEmail: normalized,
-                    recipientUserId: recipient?.id ?? null,
-                    requestedType: dto.requestedType,
-                } as any,
+                let request;
+                if (existingPending) {
+                    if (existingPending.expiresAt.getTime() >= now) {
+                        throw new ConflictError('You already have a pending request to this address');
+                    }
+                    // Renew an expired PENDING request in place so an expired invite
+                    // never locks out the address permanently and any attached housing
+                    // tenancies stay connected to the renewed request.
+                    await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${existingPending.id}::uuid FOR UPDATE`;
+                    request = await tx.contactLinkRequest.update({
+                        where: { id: existingPending.id },
+                        data: {
+                            requesterUserId,
+                            requestedType: dto.requestedType as ContactType,
+                            requesterContactId: targetContact?.id ?? null,
+                            recipientUserId: recipient?.id ?? null,
+                            message: dto.message ?? null,
+                            source: null,
+                            expiresAt,
+                        },
+                    });
+                } else {
+                    request = await tx.contactLinkRequest.create({
+                        data: {
+                            requesterUserId,
+                            requesterWorkspaceId: workspaceId,
+                            requestedType: dto.requestedType as ContactType,
+                            requesterContactId: targetContact?.id ?? null,
+                            recipientEmail: normalized,
+                            recipientUserId: recipient?.id ?? null,
+                            message: dto.message,
+                            expiresAt,
+                        },
+                    });
+                }
+
+                const workspace = await tx.workspace.findUniqueOrThrow({
+                    where: { id: workspaceId },
+                    select: { name: true, profile: { select: { displayName: true } } },
+                });
+                const senderName = workspace.profile?.displayName || workspace.name;
+
+                await tx.auditLog.create({
+                    data: {
+                        userId: requesterUserId,
+                        workspaceId,
+                        action: AuditAction.CONTACT_LINK_REQUESTED,
+                        resource: 'contact_link_request',
+                        resourceId: request.id,
+                        details: {
+                            recipientEmail: normalized,
+                            recipientUserId: recipient?.id ?? null,
+                            requestedType: dto.requestedType,
+                        } as any,
+                    },
+                });
+
+                return { request, senderName, recipient };
             },
-        });
+            { label: 'contact-link-create' },
+        );
 
         if (!recipient) {
             // Nothing to notify in-app — they have no account to notify into.
@@ -275,6 +343,8 @@ export class ContactLinksService {
                     senderName,
                     message: dto.message?.trim() || null,
                     signupUrl: `${config.APP_URL.replace(/\/+$/, '')}/signup?email=${encodeURIComponent(normalized)}`,
+                    expiresAt: request.expiresAt,
+                    expiryDays: REQUEST_TTL_DAYS,
                 }),
             }).catch((err) => logger.error('Failed to send contact invite email', { to: normalized, err }));
 
@@ -297,35 +367,59 @@ export class ContactLinksService {
     }
 
     async cancelRequest(workspaceId: string, requestId: string, userId: string) {
-        const request = await this.prisma.contactLinkRequest.findUnique({ where: { id: requestId } });
-        if (!request || request.requesterWorkspaceId !== workspaceId) {
+        const meta = await this.prisma.contactLinkRequest.findUnique({
+            where: { id: requestId },
+            select: { id: true, requesterWorkspaceId: true, recipientEmail: true },
+        });
+        if (!meta || meta.requesterWorkspaceId !== workspaceId) {
             throw new NotFoundError('Contact request');
         }
-        if (request.status !== ContactLinkRequestStatus.PENDING) {
-            throw new AppError(
-                `This request is already ${request.status.toLowerCase()}`,
-                400,
-                'INVALID_STATUS',
-            );
-        }
 
-        const updated = await this.prisma.contactLinkRequest.updateMany({
-            where: { id: requestId, status: ContactLinkRequestStatus.PENDING },
-            data: { status: ContactLinkRequestStatus.CANCELLED, respondedAt: new Date() },
-        });
-        if (updated.count === 0) {
-            throw new AppError('This request was already answered', 409, 'INVALID_STATUS');
-        }
+        await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                await lockContactLinkEmail(tx, workspaceId, meta.recipientEmail);
+                await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${requestId}::uuid FOR UPDATE`;
 
-        await this.prisma.auditLog.create({
-            data: {
-                userId,
-                workspaceId,
-                action: AuditAction.CONTACT_LINK_CANCELLED,
-                resource: 'contact_link_request',
-                resourceId: requestId,
+                const request = await tx.contactLinkRequest.findUnique({ where: { id: requestId } });
+                if (!request || request.requesterWorkspaceId !== workspaceId) {
+                    throw new NotFoundError('Contact request');
+                }
+                if (request.status !== ContactLinkRequestStatus.PENDING) {
+                    throw new AppError(
+                        `This request is already ${request.status.toLowerCase()}`,
+                        400,
+                        'INVALID_STATUS',
+                    );
+                }
+
+                await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE pending_contact_link_request_id = ${requestId}::uuid ORDER BY id ASC FOR UPDATE`;
+
+                const updated = await tx.contactLinkRequest.updateMany({
+                    where: { id: requestId, status: ContactLinkRequestStatus.PENDING },
+                    data: { status: ContactLinkRequestStatus.CANCELLED, respondedAt: new Date() },
+                });
+                if (updated.count === 0) {
+                    throw new AppError('This request was already answered', 409, 'INVALID_STATUS');
+                }
+
+                await tx.housingTenancy.updateMany({
+                    where: { pendingContactLinkRequestId: requestId },
+                    data: { pendingContactLinkRequestId: null },
+                });
+
+                await tx.auditLog.create({
+                    data: {
+                        userId,
+                        workspaceId,
+                        action: AuditAction.CONTACT_LINK_CANCELLED,
+                        resource: 'contact_link_request',
+                        resourceId: requestId,
+                    },
+                });
             },
-        });
+            { label: 'contact-link-cancel' },
+        );
 
         return { id: requestId, status: ContactLinkRequestStatus.CANCELLED };
     }
@@ -341,32 +435,53 @@ export class ContactLinksService {
      * workspace onto it.
      */
     async getIncoming(userId: string, query: ContactLinkRequestQueryDto) {
-        return this.prisma.contactLinkRequest.findMany({
-            where: {
-                recipientUserId: userId,
-                status: query.status
-                    ? (query.status as ContactLinkRequestStatus)
-                    : ContactLinkRequestStatus.PENDING,
-                ...(query.status ? {} : { expiresAt: { gt: new Date() } }),
-            },
-            orderBy: { createdAt: 'desc' },
-            include: {
-                requesterWorkspace: {
-                    select: {
-                        id: true,
-                        name: true,
-                        type: true,
-                        profile: {
-                            select: {
-                                displayName: true, legalName: true, email: true, phone: true,
-                                website: true, city: true, country: true,
+        const [rows, housingWithdrawn] = await Promise.all([
+            this.prisma.contactLinkRequest.findMany({
+                where: {
+                    recipientUserId: userId,
+                    status: query.status
+                        ? (query.status as ContactLinkRequestStatus)
+                        : ContactLinkRequestStatus.PENDING,
+                    ...(query.status ? {} : { expiresAt: { gt: new Date() } }),
+                },
+                orderBy: { createdAt: 'desc' },
+                include: {
+                    requesterWorkspace: {
+                        select: {
+                            id: true,
+                            name: true,
+                            type: true,
+                            profile: {
+                                select: {
+                                    displayName: true, legalName: true, email: true, phone: true,
+                                    website: true, city: true, country: true,
+                                },
+                            },
+                        },
+                    },
+                    requesterUser: { select: { firstName: true, lastName: true, email: true } },
+                    housingTenancies: {
+                        where: {
+                            status: 'ACTIVE',
+                            OR: [{ invitationStatus: null }, { invitationStatus: { not: 'ACCEPTED' } }],
+                        },
+                        select: {
+                            id: true,
+                            tenantName: true,
+                            unit: {
+                                select: {
+                                    name: true,
+                                    property: { select: { name: true } },
+                                },
                             },
                         },
                     },
                 },
-                requesterUser: { select: { firstName: true, lastName: true, email: true } },
-            },
-        });
+            }),
+            isGloballyWithdrawn('HOUSING', userId, this.prisma),
+        ]);
+        if (!housingWithdrawn) return rows;
+        return rows.map((row) => ({ ...row, housingTenancies: [] }));
     }
 
     async getOutgoing(workspaceId: string, query: ContactLinkRequestQueryDto) {
@@ -383,180 +498,431 @@ export class ContactLinksService {
     }
 
     async acceptRequest(requestId: string, userId: string, dto: AcceptContactLinkRequestDto) {
-        const queued: NotificationJobData[] = [];
-
-        const result = await this.prisma.$transaction(async (tx) => {
-            const request = await tx.contactLinkRequest.findUnique({ where: { id: requestId } });
-            if (!request) throw new NotFoundError('Contact request');
-            if (request.recipientUserId !== userId) {
-                throw new AuthorizationError('Only the recipient can respond to this request');
-            }
-            if (request.status !== ContactLinkRequestStatus.PENDING) {
-                throw new AppError(
-                    `This request is already ${request.status.toLowerCase()}`,
-                    400,
-                    'INVALID_STATUS',
-                );
-            }
-            if (request.expiresAt.getTime() < Date.now()) {
-                throw new AppError('This request has expired', 400, 'REQUEST_EXPIRED');
-            }
-            if (request.requesterWorkspaceId === dto.workspaceId) {
-                throw new AppError('Choose a different workspace from the requester\'s', 400, 'SAME_WORKSPACE');
-            }
-
-            await this.assertCanShareWorkspace(tx, dto.workspaceId, userId);
-
-            // Materialise the profile from what is already known — the
-            // workspace name, and the owner's account email — before judging
-            // it. Most workspaces are therefore shareable without anyone
-            // filling in a form; the gate below is left in place for the case
-            // where even that is not enough (an owner with no usable email, or
-            // details someone deliberately cleared).
-            const profile = await ensureWorkspaceProfile(tx, dto.workspaceId);
-
-            const completeness = checkProfileCompleteness(profile);
-            if (!completeness.isComplete) {
-                throw new WorkspaceProfileIncompleteError(dto.workspaceId, completeness.missing);
-            }
-
-            // Same treatment for the requester, so the mirror contact created
-            // on the accepter's side is not left blank just because the
-            // requester's workspace predates profiles.
-            const requesterProfile = await ensureWorkspaceProfile(tx, request.requesterWorkspaceId);
-
-            const recipientType = (dto.type as ContactType | undefined)
-                ?? inverseContactType(request.requestedType);
-
-            // Claim the request BEFORE building anything on it. The status
-            // filter is the atomic guard: a second accept — from another of
-            // this person's workspaces, in a tab opened a minute ago — matches
-            // zero rows and surfaces as INVALID_STATUS instead of minting a
-            // second link. No lock, no cleanup pass over other workspaces.
-            const claimed = await tx.contactLinkRequest.updateMany({
-                where: { id: request.id, status: ContactLinkRequestStatus.PENDING },
-                data: {
-                    status: ContactLinkRequestStatus.ACCEPTED,
-                    recipientWorkspaceId: dto.workspaceId,
-                    recipientType,
-                    respondedAt: new Date(),
-                },
-            });
-            if (claimed.count === 0) {
-                throw new AppError('This request was already answered', 409, 'INVALID_STATUS');
-            }
-
-            const pair = canonicalPair(request.requesterWorkspaceId, dto.workspaceId);
-            const link = await tx.contactLink.upsert({
-                where: { workspaceAId_workspaceBId: pair },
-                create: { ...pair, requestId: request.id, state: ContactLinkState.ACTIVE },
-                update: {
-                    state: ContactLinkState.ACTIVE,
-                    revokedAt: null,
-                    revokedByWorkspaceId: null,
-                },
-            });
-
-            // Requester's side: their record of the accepter.
-            const requesterContact = await this.upsertLinkedContact(tx, {
-                workspaceId: request.requesterWorkspaceId,
-                linkedWorkspaceId: dto.workspaceId,
-                linkId: link.id,
-                type: request.requestedType,
-                preferredContactId: request.requesterContactId,
-                profile,
-            });
-
-            // Accepter's side: the mirror, defaulting to the inverse role.
-            const recipientContact = await this.upsertLinkedContact(tx, {
-                workspaceId: dto.workspaceId,
-                linkedWorkspaceId: request.requesterWorkspaceId,
-                linkId: link.id,
-                type: recipientType,
-                preferredContactId: null,
-                profile: requesterProfile,
-            });
-
-            await tx.auditLog.createMany({
-                data: [
-                    {
-                        userId,
-                        workspaceId: dto.workspaceId,
-                        action: AuditAction.CONTACT_LINK_ACCEPTED,
-                        resource: 'contact_link',
-                        resourceId: link.id,
-                        details: { requestId: request.id, contactId: recipientContact.id } as any,
-                    },
-                    {
-                        userId,
-                        workspaceId: request.requesterWorkspaceId,
-                        action: AuditAction.CONTACT_LINK_ACCEPTED,
-                        resource: 'contact_link',
-                        resourceId: link.id,
-                        details: { requestId: request.id, contactId: requesterContact.id } as any,
-                    },
-                ],
-            });
-
-            queued.push({
-                userId: request.requesterUserId,
-                workspaceId: request.requesterWorkspaceId,
-                type: NotificationType.CONTACT_LINK_DECIDED,
-                title: `${profile!.displayName} accepted your request`,
-                body: `Their contact details are now on ${requesterContact.name}.`,
-                entityType: NotificationEntityType.CONTACT_LINK_REQUEST,
-                entityId: request.id,
-            });
-
-            return { link, requesterContact, recipientContact };
+        const meta = await this.prisma.contactLinkRequest.findUnique({
+            where: { id: requestId },
+            select: { id: true, requesterWorkspaceId: true, recipientEmail: true },
         });
+        if (!meta) throw new NotFoundError('Contact request');
+
+        const result = await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                // Fresh per-attempt queue so transaction retries never duplicate notifications.
+                const queued: NotificationJobData[] = [];
+
+                // Canonical lock order: advisory lock -> contact_link_requests -> housing_tenancies (by id ASC).
+                await lockContactLinkEmail(tx, meta.requesterWorkspaceId, meta.recipientEmail);
+                await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${requestId}::uuid FOR UPDATE`;
+
+                const request = await tx.contactLinkRequest.findUnique({ where: { id: requestId } });
+                if (!request) throw new NotFoundError('Contact request');
+                if (request.recipientUserId !== userId) {
+                    throw new AuthorizationError('Only the recipient can respond to this request');
+                }
+                if (request.status !== ContactLinkRequestStatus.PENDING) {
+                    throw new AppError(
+                        `This request is already ${request.status.toLowerCase()}`,
+                        400,
+                        'INVALID_STATUS',
+                    );
+                }
+                if (request.expiresAt.getTime() < Date.now()) {
+                    throw new AppError('This request has expired', 400, 'REQUEST_EXPIRED');
+                }
+                if (request.requesterWorkspaceId === dto.workspaceId) {
+                    throw new AppError('Choose a different workspace from the requester\'s', 400, 'SAME_WORKSPACE');
+                }
+
+                await this.assertCanShareWorkspace(tx, dto.workspaceId, userId);
+
+                // Lock any housing tenancies referencing this request in deterministic id order
+                // before touching contacts or claiming the request.
+                await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE pending_contact_link_request_id = ${request.id}::uuid ORDER BY id ASC FOR UPDATE`;
+
+                const pendingTenancies = await tx.housingTenancy.findMany({
+                    where: {
+                        workspaceId: request.requesterWorkspaceId,
+                        pendingContactLinkRequestId: request.id,
+                        status: 'ACTIVE',
+                        OR: [{ invitationStatus: null }, { invitationStatus: { not: 'ACCEPTED' } }],
+                    },
+                    orderBy: { id: 'asc' },
+                    include: {
+                        unit: { include: { property: { select: propertySelect } } },
+                    },
+                });
+
+                // If this business workspace is already connected to the requester
+                // through a different signatory, accepting a tenancy with it would
+                // route tenancy access and rent receipts to that other person.
+                // Ask the tenant to accept with their personal workspace instead
+                // (before claiming, so the request stays open to retry immediately).
+                const pair = canonicalPair(request.requesterWorkspaceId, dto.workspaceId);
+                const existingLink = await tx.contactLink.findUnique({
+                    where: { workspaceAId_workspaceBId: pair },
+                    include: { request: true },
+                });
+                if (
+                    pendingTenancies.length > 0 &&
+                    existingLink?.state === ContactLinkState.ACTIVE &&
+                    existingLink.request
+                ) {
+                    const existingSignatory =
+                        existingLink.request.requesterWorkspaceId === request.requesterWorkspaceId
+                            ? existingLink.request.recipientUserId
+                            : existingLink.request.requesterUserId;
+                    if (existingSignatory && existingSignatory !== userId) {
+                        throw new AppError(
+                            'This business workspace is already connected through another team member. Accept with your Personal workspace instead so your tenancy and rent receipts go directly to you.',
+                            409,
+                            'WORKSPACE_LINKED_TO_OTHER_USER',
+                        );
+                    }
+                }
+
+                // Materialise the profile from what is already known — the
+                // workspace name, and the owner's account email — before judging
+                // it. Most workspaces are therefore shareable without anyone
+                // filling in a form; the gate below is left in place for the case
+                // where even that is not enough (an owner with no usable email, or
+                // details someone deliberately cleared).
+                const profile = await ensureWorkspaceProfile(tx, dto.workspaceId);
+
+                const completeness = checkProfileCompleteness(profile);
+                if (!completeness.isComplete) {
+                    throw new WorkspaceProfileIncompleteError(dto.workspaceId, completeness.missing);
+                }
+
+                // Same treatment for the requester, so the mirror contact created
+                // on the accepter's side is not left blank just because the
+                // requester's workspace predates profiles.
+                const requesterProfile = await ensureWorkspaceProfile(tx, request.requesterWorkspaceId);
+
+                const recipientType = (dto.type as ContactType | undefined)
+                    ?? inverseContactType(request.requestedType);
+
+                // Claim the request BEFORE building anything on it.
+                const claimed = await tx.contactLinkRequest.updateMany({
+                    where: { id: request.id, status: ContactLinkRequestStatus.PENDING },
+                    data: {
+                        status: ContactLinkRequestStatus.ACCEPTED,
+                        recipientWorkspaceId: dto.workspaceId,
+                        recipientType,
+                        respondedAt: new Date(),
+                    },
+                });
+                if (claimed.count === 0) {
+                    throw new AppError('This request was already answered', 409, 'INVALID_STATUS');
+                }
+
+                const link = await tx.contactLink.upsert({
+                    where: { workspaceAId_workspaceBId: pair },
+                    create: { ...pair, requestId: request.id, state: ContactLinkState.ACTIVE },
+                    update: {
+                        // When reconnecting a previously revoked link, adopt the
+                        // new accepted request so its signatory becomes authoritative.
+                        ...(existingLink?.state !== ContactLinkState.ACTIVE
+                            ? { requestId: request.id }
+                            : {}),
+                        state: ContactLinkState.ACTIVE,
+                        revokedAt: null,
+                        revokedByWorkspaceId: null,
+                    },
+                });
+
+                // Requester's side: their record of the accepter.
+                const requesterContact = await this.upsertLinkedContact(tx, {
+                    workspaceId: request.requesterWorkspaceId,
+                    linkedWorkspaceId: dto.workspaceId,
+                    linkId: link.id,
+                    type: request.requestedType,
+                    preferredContactId: request.requesterContactId,
+                    profile,
+                });
+
+                // Accepter's side: the mirror, defaulting to the inverse role.
+                const recipientContact = await this.upsertLinkedContact(tx, {
+                    workspaceId: dto.workspaceId,
+                    linkedWorkspaceId: request.requesterWorkspaceId,
+                    linkId: link.id,
+                    type: recipientType,
+                    preferredContactId: null,
+                    profile: requesterProfile,
+                });
+
+                await tx.auditLog.createMany({
+                    data: [
+                        {
+                            userId,
+                            workspaceId: dto.workspaceId,
+                            action: AuditAction.CONTACT_LINK_ACCEPTED,
+                            resource: 'contact_link',
+                            resourceId: link.id,
+                            details: { requestId: request.id, contactId: recipientContact.id } as any,
+                        },
+                        {
+                            userId,
+                            workspaceId: request.requesterWorkspaceId,
+                            action: AuditAction.CONTACT_LINK_ACCEPTED,
+                            resource: 'contact_link',
+                            resourceId: link.id,
+                            details: { requestId: request.id, contactId: requesterContact.id } as any,
+                        },
+                    ],
+                });
+
+                const housingWithdrawn =
+                    pendingTenancies.length > 0
+                        ? await isGloballyWithdrawn('HOUSING', userId, tx)
+                        : false;
+
+                const heldUnits =
+                    housingWithdrawn && pendingTenancies.length > 0
+                        ? pendingTenancies.map((t) => housingLabel(t.unit)).join(', ')
+                        : null;
+
+                queued.push({
+                    userId: request.requesterUserId,
+                    workspaceId: request.requesterWorkspaceId,
+                    type: NotificationType.CONTACT_LINK_DECIDED,
+                    title: `${profile!.displayName} accepted your request`,
+                    body: heldUnits
+                        ? `Their contact details are now on ${requesterContact.name}. Housing is temporarily unavailable, so the tenancy invitation for ${heldUnits} was held — use Resend invite on the tenancy once Housing returns.`
+                        : `Their contact details are now on ${requesterContact.name}.`,
+                    entityType: NotificationEntityType.CONTACT_LINK_REQUEST,
+                    entityId: request.id,
+                });
+
+                const linkedTenancies: Array<{ id: string; propertyName: string; unitName: string }> = [];
+                if (pendingTenancies.length > 0) {
+                    const resolvedRecipient = await entryRecipient(
+                        tx,
+                        requesterContact.id,
+                        request.requesterWorkspaceId,
+                    );
+                    if (resolvedRecipient !== userId) {
+                        throw new AppError(
+                            'This business workspace is already connected through another team member. Accept with your Personal workspace instead so your tenancy and rent receipts go directly to you.',
+                            409,
+                            'WORKSPACE_LINKED_TO_OTHER_USER',
+                        );
+                    }
+                }
+
+                for (const tenancy of pendingTenancies) {
+                    const updatedTenancy = await tx.housingTenancy.update({
+                        where: { id: tenancy.id },
+                        data: {
+                            contactId: requesterContact.id,
+                            tenantUserId: userId,
+                            invitationStatus: 'PENDING',
+                            pendingContactLinkRequestId: null,
+                            version: { increment: 1 },
+                        },
+                    });
+                    await tx.auditLog.create({
+                        data: {
+                            userId,
+                            workspaceId: request.requesterWorkspaceId,
+                            action: 'HOUSING_TENANT_INVITED',
+                            resource: 'housing',
+                            resourceId: tenancy.id,
+                            details: {
+                                contactId: requesterContact.id,
+                                viaContactLinkRequestId: request.id,
+                                ...(housingWithdrawn ? { invitationHeld: true } : {}),
+                            } as any,
+                        },
+                    });
+                    // Hold tenancy email, in-app notification, and UI CTA while
+                    // Housing is rolled back / hidden platform-wide so we never
+                    // send users into a blocked page. The landlord notification
+                    // above instructs them to resend once Housing returns.
+                    if (!housingWithdrawn) {
+                        await rentalNotify(tx, userId, {
+                            type: 'HOUSING_INVITATION',
+                            entityType: 'HOUSING_TENANCY',
+                            entityId: tenancy.id,
+                            title: 'Review your housing tenancy',
+                            body: `You have been assigned ${housingLabel(tenancy.unit)}. Review the dates and rent in My tenancies.`,
+                            groupKey: `tenancy:${tenancy.id}:invite:${updatedTenancy.version}`,
+                        });
+                        linkedTenancies.push({
+                            id: tenancy.id,
+                            propertyName: tenancy.unit.property.name,
+                            unitName: tenancy.unit.name,
+                        });
+                    }
+                }
+
+                // Detach any non-active or already-accepted tenancies that still referenced this request.
+                await tx.housingTenancy.updateMany({
+                    where: { pendingContactLinkRequestId: request.id },
+                    data: { pendingContactLinkRequestId: null },
+                });
+
+                return {
+                    link,
+                    requesterContact,
+                    recipientContact,
+                    linkedTenancies,
+                    senderName: requesterProfile.displayName,
+                    queued,
+                };
+            },
+            { label: 'contact-link-accept' },
+        );
 
         // Dispatched only once the transaction commits — a notification for a
         // rolled-back acceptance would be a lie the requester acts on.
-        for (const job of queued) NotificationsService.dispatch(job);
+        for (const job of result.queued) NotificationsService.dispatch(job);
 
-        return result;
+        if (result.linkedTenancies.length > 0) {
+            const recipient = await this.prisma.user.findUnique({
+                where: { id: userId },
+                select: { firstName: true, email: true, emailVerified: true },
+            });
+            if (recipient?.emailVerified) {
+                const appUrl = config.APP_URL.replace(/\/+$/, '');
+                for (const t of result.linkedTenancies) {
+                    sendEmail({
+                        to: recipient.email,
+                        subject: `Review your tenancy for ${t.propertyName} · ${t.unitName} on ${config.APP_NAME}`,
+                        html: housingTenancyAssignedEmailTemplate({
+                            recipientName: recipient.firstName,
+                            senderName: result.senderName,
+                            propertyName: t.propertyName,
+                            unitName: t.unitName,
+                            reviewUrl: `${appUrl}/rental-notices/${t.id}`,
+                        }),
+                    }).catch((err) =>
+                        logger.error('Failed to send bridged tenancy email', { tenancyId: t.id, err }),
+                    );
+                }
+            }
+        }
+
+        return {
+            link: result.link,
+            requesterContact: result.requesterContact,
+            recipientContact: result.recipientContact,
+            linkedTenancies: result.linkedTenancies,
+        };
     }
 
     async declineRequest(requestId: string, userId: string, dto: DeclineContactLinkRequestDto) {
-        const request = await this.prisma.contactLinkRequest.findUnique({ where: { id: requestId } });
-        if (!request) throw new NotFoundError('Contact request');
-        if (request.recipientUserId !== userId) {
-            throw new AuthorizationError('Only the recipient can respond to this request');
-        }
-        if (request.status !== ContactLinkRequestStatus.PENDING) {
-            throw new AppError(
-                `This request is already ${request.status.toLowerCase()}`,
-                400,
-                'INVALID_STATUS',
-            );
-        }
-
-        const claimed = await this.prisma.contactLinkRequest.updateMany({
-            where: { id: requestId, status: ContactLinkRequestStatus.PENDING },
-            data: {
-                status: ContactLinkRequestStatus.DECLINED,
-                declinedReason: dto.reason,
-                respondedAt: new Date(),
-            },
+        const meta = await this.prisma.contactLinkRequest.findUnique({
+            where: { id: requestId },
+            select: { id: true, requesterWorkspaceId: true, recipientEmail: true },
         });
-        if (claimed.count === 0) {
-            throw new AppError('This request was already answered', 409, 'INVALID_STATUS');
-        }
+        if (!meta) throw new NotFoundError('Contact request');
 
-        await this.prisma.auditLog.create({
-            data: {
-                userId,
-                workspaceId: request.requesterWorkspaceId,
-                action: AuditAction.CONTACT_LINK_DECLINED,
-                resource: 'contact_link_request',
-                resourceId: requestId,
+        const declined = await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                await lockContactLinkEmail(tx, meta.requesterWorkspaceId, meta.recipientEmail);
+                await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${requestId}::uuid FOR UPDATE`;
+
+                const request = await tx.contactLinkRequest.findUnique({ where: { id: requestId } });
+                if (!request) throw new NotFoundError('Contact request');
+                if (request.recipientUserId !== userId) {
+                    throw new AuthorizationError('Only the recipient can respond to this request');
+                }
+                if (request.status !== ContactLinkRequestStatus.PENDING) {
+                    throw new AppError(
+                        `This request is already ${request.status.toLowerCase()}`,
+                        400,
+                        'INVALID_STATUS',
+                    );
+                }
+
+                await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE pending_contact_link_request_id = ${requestId}::uuid ORDER BY id ASC FOR UPDATE`;
+
+                const claimed = await tx.contactLinkRequest.updateMany({
+                    where: { id: requestId, status: ContactLinkRequestStatus.PENDING },
+                    data: {
+                        status: ContactLinkRequestStatus.DECLINED,
+                        declinedReason: dto.reason,
+                        respondedAt: new Date(),
+                    },
+                });
+                if (claimed.count === 0) {
+                    throw new AppError('This request was already answered', 409, 'INVALID_STATUS');
+                }
+
+                const affectedTenancies = await tx.housingTenancy.findMany({
+                    where: {
+                        workspaceId: request.requesterWorkspaceId,
+                        pendingContactLinkRequestId: requestId,
+                        status: 'ACTIVE',
+                        OR: [{ invitationStatus: null }, { invitationStatus: { not: 'ACCEPTED' } }],
+                    },
+                    orderBy: { id: 'asc' },
+                    include: {
+                        unit: { include: { property: { select: propertySelect } } },
+                    },
+                });
+
+                // Keep pendingContactLinkRequestId pointing at the declined request on
+                // active unaccepted tenancies so the landlord sees the decline trace on
+                // TenancyDetail; write an audit record and notify the landlord per unit.
+                for (const tenancy of affectedTenancies) {
+                    await tx.auditLog.create({
+                        data: {
+                            userId,
+                            workspaceId: request.requesterWorkspaceId,
+                            action: 'HOUSING_TENANT_INVITE_DECLINED',
+                            resource: 'housing',
+                            resourceId: tenancy.id,
+                            details: {
+                                contactLinkRequestId: requestId,
+                                email: request.recipientEmail,
+                                reason: dto.reason?.trim() || null,
+                            } as any,
+                        },
+                    });
+                    await rentalNotify(
+                        tx,
+                        request.requesterUserId,
+                        {
+                            type: 'HOUSING_UPDATED',
+                            entityType: 'HOUSING_TENANCY',
+                            entityId: tenancy.id,
+                            title: 'Tenant declined contact invitation',
+                            body: `${request.recipientEmail} declined the contact request for ${housingLabel(tenancy.unit)}.`,
+                            groupKey: `tenancy:${tenancy.id}:invite-declined:${requestId}`,
+                        },
+                        request.requesterWorkspaceId,
+                    );
+                }
+
+                // Clear the pointer only on non-active or already-accepted tenancies.
+                await tx.housingTenancy.updateMany({
+                    where: {
+                        pendingContactLinkRequestId: requestId,
+                        NOT: { id: { in: affectedTenancies.map((t) => t.id) } },
+                    },
+                    data: { pendingContactLinkRequestId: null },
+                });
+
+                await tx.auditLog.create({
+                    data: {
+                        userId,
+                        workspaceId: request.requesterWorkspaceId,
+                        action: AuditAction.CONTACT_LINK_DECLINED,
+                        resource: 'contact_link_request',
+                        resourceId: requestId,
+                    },
+                });
+
+                return request;
             },
-        });
+            { label: 'contact-link-decline' },
+        );
 
         this.notify({
-            userId: request.requesterUserId,
-            workspaceId: request.requesterWorkspaceId,
+            userId: declined.requesterUserId,
+            workspaceId: declined.requesterWorkspaceId,
             type: NotificationType.CONTACT_LINK_DECIDED,
             title: 'Contact request declined',
             body: dto.reason?.trim() || 'Your request to connect was declined.',
@@ -674,19 +1040,27 @@ export class ContactLinksService {
         let contact = await tx.contact.findFirst({ where: { workspaceId, linkedWorkspaceId } });
 
         // Then the row the requester picked (or we matched by email) at request
-        // time — as long as it is still here and still unattached.
+        // time — only if still active, unattached, and never a STAFF row.
         if (!contact && preferredContactId) {
             contact = await tx.contact.findFirst({
-                where: { id: preferredContactId, workspaceId, contactLinkId: null },
+                where: {
+                    id: preferredContactId,
+                    workspaceId,
+                    isActive: true,
+                    contactLinkId: null,
+                    type: { not: ContactType.STAFF },
+                },
             });
         }
 
-        // Then anything already recorded under the same email.
+        // Then any active non-STAFF manual contact already recorded under the same email.
         if (!contact && profile?.email) {
             contact = await tx.contact.findFirst({
                 where: {
                     workspaceId,
+                    isActive: true,
                     contactLinkId: null,
+                    type: { not: ContactType.STAFF },
                     email: { equals: profile.email, mode: 'insensitive' },
                 },
             });
@@ -704,15 +1078,17 @@ export class ContactLinksService {
                     workspaceId,
                     type,
                     name: seededName,
+                    isActive: true,
                     linkedWorkspaceId,
                     contactLinkId: linkId,
                     linkedSnapshot: { name: seededName } as Prisma.InputJsonValue,
                 },
             });
         } else {
+            // Reactivate if this workspace's existing linked contact had been soft-deleted.
             contact = await tx.contact.update({
                 where: { id: contact.id },
-                data: { linkedWorkspaceId, contactLinkId: linkId, type },
+                data: { linkedWorkspaceId, contactLinkId: linkId, type, isActive: true },
             });
         }
 
@@ -749,44 +1125,48 @@ export class ContactLinksService {
         }
     }
 
-    private async assertLinkableContact(workspaceId: string, contactId: string) {
-        const contact = await this.prisma.contact.findFirst({
-            where: { id: contactId, workspaceId },
+    private async assertLinkableContact(
+        workspaceId: string,
+        contactId: string,
+        db: Prisma.TransactionClient | PrismaClient = this.prisma,
+    ) {
+        const contact = await db.contact.findFirst({
+            where: { id: contactId, workspaceId, isActive: true },
         });
         if (!contact) throw new NotFoundError('Contact');
+        if (contact.type === ContactType.STAFF) {
+            throw new AppError('Staff contacts cannot be linked as external contacts', 400, 'INVALID_CONTACT');
+        }
         if (contact.contactLinkId) {
             throw new ConflictError('That contact is already connected to another workspace');
         }
         return contact;
     }
 
-    private findContactByEmail(workspaceId: string, email: string) {
-        return this.prisma.contact.findFirst({
+    private findContactByEmail(
+        workspaceId: string,
+        email: string,
+        db: Prisma.TransactionClient | PrismaClient = this.prisma,
+    ) {
+        return db.contact.findFirst({
             where: {
                 workspaceId,
+                isActive: true,
                 contactLinkId: null,
+                type: { not: ContactType.STAFF },
                 email: { equals: email, mode: 'insensitive' },
             },
             select: { id: true, name: true, email: true, type: true },
         });
     }
 
-    /** Any ACTIVE link between this workspace and any workspace of that user. */
+    /**
+     * An active linked contact in `workspaceId` whose authoritative `entryRecipient`
+     * is `userId`. Keeps lookup, invitation, and tenancy acceptance on one rule so
+     * a business connected through its owner is never mistaken for another member.
+     */
     private async findActiveLinkWithUser(workspaceId: string, userId: string) {
-        const contact = await this.prisma.contact.findFirst({
-            where: {
-                workspaceId,
-                contactLink: { state: ContactLinkState.ACTIVE },
-                linkedWorkspace: {
-                    OR: [
-                        { ownerId: userId },
-                        { members: { some: { userId } } },
-                    ],
-                },
-            },
-            select: { id: true, contactLinkId: true },
-        });
-        return contact ? { contactId: contact.id, linkId: contact.contactLinkId } : null;
+        return findLinkedContactForRecipient(this.prisma, workspaceId, userId);
     }
 
     private notify(job: NotificationJobData) {

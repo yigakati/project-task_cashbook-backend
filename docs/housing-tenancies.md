@@ -25,13 +25,45 @@ inventory rentals. No existing rental is migrated into a housing unit.
    due day. An offline tenant needs no account and no contact, so this does not
    bypass the platform's existing manual-contact creation rules. Attach an
    existing customer contact for shared payments and app invitations.
-3. A verified matching contact or an active contact connection can receive an
-   invitation. The invitation freezes the recipient's user ID. The tenant
-   reviews and accepts in **My tenancies** before seeing charges, payments and
-   concerns. Acceptance does not make the tenant a workspace member or create a
-   financial entry. Declining app access does not erase the landlord's occupancy
-   record. An offline tenant can be linked later using **Link / invite tenant**;
-   earlier receipts are not automatically resent.
+3. A verified matching contact or an active contact connection (matched by its
+   authoritative `entryRecipient` signatory) can receive an invitation directly,
+   or a manager with `MANAGE_REFERENCE_DATA` can look up and invite any tenant
+   by exact email directly inside the tenancy assignment and **Link / invite
+   tenant** forms (`inviteEmail` + optional `inviteMessage`):
+   - **Already connected** (by `entryRecipient`): attaches the linked contact
+     and sends the tenancy invitation (`PENDING`) immediately.
+   - **Existing unlinked user**: creates or reuses a pending `ContactLinkRequest`
+     (14-day expiry, never shortening an ordinary 30-day contact request) and
+     sends an in-app notification plus a tenancy-contextualized connect email
+     (with verify-account wording when the account is unverified).
+   - **Unregistered email**: creates or refreshes a pending `ContactLinkRequest`
+     tagged `source = 'HOUSING'` (14-day expiry) and sends a tenancy-specific
+     signup email naming the workspace, property and unit with a pre-filled
+     `/signup?email=...` link. Multiple units for the same address share one
+     pending request.
+   - **Automatic bridging**: when the recipient accepts the contact request in
+     **Settings → Contacts** (which displays `Tenancy · <Property> · <Unit>`
+     context badges), every active unaccepted tenancy attached to that request
+     bridges atomically (`contactId`, `tenantUserId`, `invitationStatus = 'PENDING'`),
+     dispatches a `HOUSING_INVITATION` notification + email (held while Housing
+     is globally rolled back), and offers a **Review tenancy** action. If the
+     chosen business workspace is already connected through another team member,
+     acceptance asks the tenant to use their Personal workspace so the tenancy
+     and rent receipts route directly to them.
+   - **Manage pending invites**: `POST .../invite/resend` refreshes the expiry
+     (without shortening longer contact requests) and resends the appropriate
+     signup, connect, or tenancy email; `POST .../invite/cancel` detaches the
+     tenancy and cancels the underlying request only when Housing created it and
+     no other active tenancies depend on it. Replacing an unaccepted pending
+     tenant clears the prior invitation in the same transaction and notifies the
+     withdrawn tenant; move-out cancels orphaned Housing-created requests; and a
+     declined contact request is audited and shown on the tenancy detail view.
+   - The invitation freezes the recipient's user ID. The tenant reviews and
+     accepts in **My tenancies** before seeing charges, payments and concerns.
+     Acceptance does not make the tenant a workspace member or create a
+     financial entry. Declining app access does not erase the landlord's
+     occupancy record. Earlier receipts are not automatically resent when an
+     offline tenant is linked later.
 4. Monthly periods follow the original move-in anniversary. January 31 progresses
    to February 28/29 and then March 31. Dates use half-open intervals `[start,end)`:
    the move-out date is the first day the tenant no longer occupies the unit.
@@ -127,8 +159,11 @@ charge is due, on its due date and weekly while overdue. Paid/cancelled periods
 are skipped. Workspace-local calendar dates govern due checks. Deterministic
 notification keys prevent duplicate delivery across scheduler retries/replicas.
 Tenants' notifications live in their own accessible workspace, not the landlord's;
-notification links resolve the correct personal or management view. No email,
-SMS or push delivery was introduced.
+notification links resolve the correct personal or management view.
+Tenancy-contextualized transactional emails (HTML-escaped, with calendar-day
+expiry copy derived from `expiresAt`) cover unregistered tenant signup invites,
+unlinked existing-user connect invites (including unverified accounts), and
+assigned/bridged tenancy review notices; no SMS or push delivery was introduced.
 
 ## API
 
@@ -147,9 +182,11 @@ Pagination uses `page` and `limit` (maximum 100).
 | PATCH | `/workspaces/:workspaceId/housing/units/:id` | Edit, archive or restore, with `expectedVersion` |
 | POST | `/workspaces/:workspaceId/housing/units/:id/photos` | Multipart image field `file` |
 | GET, DELETE | `/workspaces/:workspaceId/housing/units/:id/photos/:photoId` | Private photo URL or soft deletion |
-| GET, POST | `/workspaces/:workspaceId/housing/tenancies` | History or assignment |
-| GET | `/workspaces/:workspaceId/housing/tenancies/:id` | Terms, periods and paginated receipts |
-| POST | `/workspaces/:workspaceId/housing/tenancies/:id/invite` | Link/invite an existing contact |
+| GET, POST | `/workspaces/:workspaceId/housing/tenancies` | History or assignment (offline, existing contact, or inline `inviteEmail`) |
+| GET | `/workspaces/:workspaceId/housing/tenancies/:id` | Terms, pending/declined invite status, periods and paginated receipts |
+| POST | `/workspaces/:workspaceId/housing/tenancies/:id/invite` | Link an existing contact or send/attach an inline email invitation (`expectedVersion`) |
+| POST | `/workspaces/:workspaceId/housing/tenancies/:id/invite/resend` | Refresh expiry (without shortening longer requests) and resend pending invite email (`expectedVersion`) |
+| POST | `/workspaces/:workspaceId/housing/tenancies/:id/invite/cancel` | Detach pending email invite and cancel orphaned Housing-created request (`expectedVersion`) |
 | POST | `/workspaces/:workspaceId/housing/tenancies/:id/end` | Actual move-out or cancellation |
 | POST | `/workspaces/:workspaceId/housing/tenancies/:id/periods` | Generate through a date |
 | PATCH | `/workspaces/:workspaceId/housing/tenancies/:id/periods/:periodId` | Charge/due-date adjustment with reason/version |

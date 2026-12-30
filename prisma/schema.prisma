@@ -1014,17 +1014,21 @@ model ContactLinkRequest {
   recipientType        ContactType? @map("recipient_type")
 
   message        String?
+  /// Origin of the request (e.g. "HOUSING" when created from a tenancy invite
+  /// flow; null for ordinary contact requests created from Settings -> Contacts).
+  source         String?   @map("source")
   declinedReason String?   @map("declined_reason")
   respondedAt    DateTime? @map("responded_at")
   expiresAt      DateTime  @map("expires_at")
   createdAt      DateTime  @default(now()) @map("created_at")
   updatedAt      DateTime  @updatedAt @map("updated_at")
 
-  requesterUser      User         @relation("ContactLinkRequester", fields: [requesterUserId], references: [id])
-  recipientUser      User?        @relation("ContactLinkRecipient", fields: [recipientUserId], references: [id])
-  requesterWorkspace Workspace    @relation("ContactLinkRequestRequester", fields: [requesterWorkspaceId], references: [id], onDelete: Cascade)
-  recipientWorkspace Workspace?   @relation("ContactLinkRequestRecipient", fields: [recipientWorkspaceId], references: [id], onDelete: SetNull)
+  requesterUser      User             @relation("ContactLinkRequester", fields: [requesterUserId], references: [id])
+  recipientUser      User?            @relation("ContactLinkRecipient", fields: [recipientUserId], references: [id])
+  requesterWorkspace Workspace        @relation("ContactLinkRequestRequester", fields: [requesterWorkspaceId], references: [id], onDelete: Cascade)
+  recipientWorkspace Workspace?       @relation("ContactLinkRequestRecipient", fields: [recipientWorkspaceId], references: [id], onDelete: SetNull)
   link               ContactLink?
+  housingTenancies   HousingTenancy[]
 
   @@index([recipientUserId, status])
   /// Looked up on every signup, to hand a new account the invites already
@@ -4428,38 +4432,44 @@ model HousingUnit {
 }
 
 model HousingTenancy {
-  id                String                  @id @default(uuid()) @db.Uuid
-  workspaceId       String                  @map("workspace_id") @db.Uuid
-  unitId            String                  @map("unit_id") @db.Uuid
-  tenantName        String                  @map("tenant_name")
-  contactId         String?                 @map("contact_id") @db.Uuid
+  id                          String                  @id @default(uuid()) @db.Uuid
+  workspaceId                 String                  @map("workspace_id") @db.Uuid
+  unitId                      String                  @map("unit_id") @db.Uuid
+  tenantName                  String                  @map("tenant_name")
+  contactId                   String?                 @map("contact_id") @db.Uuid
   // Frozen invitation identity. Contact edits must not silently change occupants.
-  tenantUserId      String?                 @map("tenant_user_id") @db.Uuid
-  invitationStatus  TenantInvitationStatus? @map("invitation_status")
-  status            HousingTenancyStatus    @default(ACTIVE)
-  startDate         DateTime                @map("start_date") @db.Date
-  endDate           DateTime?               @map("end_date") @db.Date
-  actualEndDate     DateTime?               @map("actual_end_date") @db.Date
-  monthlyRent       Decimal                 @map("monthly_rent") @db.Decimal(20, 4)
-  firstPeriodAmount Decimal?                @map("first_period_amount") @db.Decimal(20, 4)
-  finalPeriodAmount Decimal?                @map("final_period_amount") @db.Decimal(20, 4)
-  dueDay            Int                     @map("due_day")
-  currency          String
-  notes             String?
-  version           Int                     @default(1)
-  createdById       String                  @map("created_by_id") @db.Uuid
-  createdAt         DateTime                @default(now()) @map("created_at")
-  updatedAt         DateTime                @updatedAt @map("updated_at")
-  workspace         Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  unit              HousingUnit             @relation(fields: [unitId, workspaceId], references: [id, workspaceId], onDelete: Cascade, map: "housing_tenancies_unit_workspace_fkey")
-  contact           Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
-  tenantUser        User?                   @relation(fields: [tenantUserId], references: [id], onDelete: SetNull)
-  periods           RentPeriod[]
-  payments          RentPayment[]
-  issues            RentalIssue[]
+  tenantUserId                String?                 @map("tenant_user_id") @db.Uuid
+  invitationStatus            TenantInvitationStatus? @map("invitation_status")
+  /// Optional pending ContactLinkRequest created from a tenancy assignment or
+  /// invite flow. Cleared once bridged on acceptance, cancelled, declined, or
+  /// when the tenancy ends or links directly to a contact.
+  pendingContactLinkRequestId String?                 @map("pending_contact_link_request_id") @db.Uuid
+  status                      HousingTenancyStatus    @default(ACTIVE)
+  startDate                   DateTime                @map("start_date") @db.Date
+  endDate                     DateTime?               @map("end_date") @db.Date
+  actualEndDate               DateTime?               @map("actual_end_date") @db.Date
+  monthlyRent                 Decimal                 @map("monthly_rent") @db.Decimal(20, 4)
+  firstPeriodAmount           Decimal?                @map("first_period_amount") @db.Decimal(20, 4)
+  finalPeriodAmount           Decimal?                @map("final_period_amount") @db.Decimal(20, 4)
+  dueDay                      Int                     @map("due_day")
+  currency                    String
+  notes                       String?
+  version                     Int                     @default(1)
+  createdById                 String                  @map("created_by_id") @db.Uuid
+  createdAt                   DateTime                @default(now()) @map("created_at")
+  updatedAt                   DateTime                @updatedAt @map("updated_at")
+  workspace                   Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  unit                        HousingUnit             @relation(fields: [unitId, workspaceId], references: [id, workspaceId], onDelete: Cascade, map: "housing_tenancies_unit_workspace_fkey")
+  contact                     Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  tenantUser                  User?                   @relation(fields: [tenantUserId], references: [id], onDelete: SetNull)
+  pendingContactLinkRequest   ContactLinkRequest?     @relation(fields: [pendingContactLinkRequestId], references: [id], onDelete: SetNull)
+  periods                     RentPeriod[]
+  payments                    RentPayment[]
+  issues                      RentalIssue[]
 
   @@index([workspaceId, status])
   @@index([tenantUserId, invitationStatus])
+  @@index([pendingContactLinkRequestId])
   @@index([unitId, startDate])
   @@map("housing_tenancies")
 }

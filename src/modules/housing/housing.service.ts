@@ -1,12 +1,46 @@
 import { inject, injectable } from 'tsyringe';
-import { HousingTenancy, Prisma, PrismaClient } from '@prisma/client';
+import {
+    ContactLinkRequestStatus,
+    ContactLinkState,
+    ContactType,
+    HousingTenancy,
+    NotificationEntityType,
+    NotificationType,
+    Prisma,
+    PrismaClient,
+} from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { DateTime } from 'luxon';
 import { createHash } from 'node:crypto';
-import { AppError, ConflictError, NotFoundError } from '../../core/errors/AppError';
+import {
+    AppError,
+    AuthorizationError,
+    ConflictError,
+    NotFoundError,
+} from '../../core/errors/AppError';
+import { AuditAction } from '../../core/types';
+import { WorkspacePermission } from '../../core/types/workspace-permissions';
+import { workspaceUserCan } from '../../core/authz/workspace-access';
 import { withFinancialTransaction } from '../../core/db/transaction';
+import { sendEmail } from '../../config/email';
+import { config } from '../../config';
+import { logger } from '../../utils/logger';
+import {
+    housingTenancyAssignedEmailTemplate,
+    housingTenantConnectEmailTemplate,
+    housingTenantSignupEmailTemplate,
+} from '../../utils/emailTemplates';
+import {
+    HOUSING_TENANT_INVITE_EXPIRY_DAYS,
+    lockContactLinkEmail,
+} from '../contact-links/contact-links.service';
+import { NotificationsService, NotificationJobData } from '../notifications/notifications.service';
 import { EntriesService } from '../entries/entries.service';
-import { entryRecipient, syncSharedEntry } from '../shared-entries/shared-entries.lifecycle';
+import {
+    entryRecipient,
+    findLinkedContactForRecipient,
+    syncSharedEntry,
+} from '../shared-entries/shared-entries.lifecycle';
 import { housingWorkspace, rentalNotify, rentBook } from './housing-access';
 import { dbDate, isoDate, monthlySchedule } from './housing-schedule';
 import {
@@ -20,6 +54,7 @@ import {
     endTenancySchema,
     periodUpdateSchema,
     inviteSchema,
+    tenancyVersionSchema,
 } from './housing.dto';
 import { z } from 'zod';
 import {
@@ -31,8 +66,21 @@ import {
 } from './housing-properties.service';
 
 const photoSelect = { id: true, fileName: true, mimeType: true } satisfies Prisma.AttachmentSelect;
+const pendingContactInviteSelect = {
+    id: true,
+    status: true,
+    source: true,
+    recipientEmail: true,
+    recipientUserId: true,
+    message: true,
+    declinedReason: true,
+    respondedAt: true,
+    expiresAt: true,
+    createdAt: true,
+} satisfies Prisma.ContactLinkRequestSelect;
 const tenancyInclude = {
     workspace: { select: { name: true, profile: { select: { displayName: true } } } },
+    pendingContactLinkRequest: { select: pendingContactInviteSelect },
     unit: {
         include: {
             property: { select: propertySelect },
@@ -271,12 +319,44 @@ export class HousingService {
             createdById,
             notes,
             workspaceId,
+            pendingContactLinkRequestId,
+            pendingContactLinkRequest,
             ...tenancy
         } = row;
+        const pendingInvite =
+            pendingContactLinkRequest && pendingContactLinkRequest.status === 'PENDING'
+                ? {
+                      requestId: pendingContactLinkRequest.id,
+                      email: pendingContactLinkRequest.recipientEmail,
+                      isRegisteredUser: Boolean(pendingContactLinkRequest.recipientUserId),
+                      isHousingCreated: pendingContactLinkRequest.source === 'HOUSING',
+                      expiresAt: pendingContactLinkRequest.expiresAt,
+                      createdAt: pendingContactLinkRequest.createdAt,
+                  }
+                : null;
+        const declinedInvite =
+            pendingContactLinkRequest && pendingContactLinkRequest.status === 'DECLINED'
+                ? {
+                      requestId: pendingContactLinkRequest.id,
+                      email: pendingContactLinkRequest.recipientEmail,
+                      reason: pendingContactLinkRequest.declinedReason ?? null,
+                      declinedAt: pendingContactLinkRequest.respondedAt ?? null,
+                  }
+                : null;
         return {
             ...tenancy,
             landlordName: workspace.profile?.displayName || workspace.name,
-            ...(landlord ? { workspaceId, tenantUserId, contactId, notes } : {}),
+            ...(landlord
+                ? {
+                      workspaceId,
+                      tenantUserId,
+                      contactId,
+                      notes,
+                      pendingContactLinkRequestId,
+                      pendingInvite,
+                      declinedInvite,
+                  }
+                : {}),
             unit: {
                 id: unit.id,
                 name: unit.name,
@@ -450,10 +530,255 @@ export class HousingService {
             groupKey: `tenancy:${tenancy.id}:invite:${tenancy.version}`,
         });
     }
+    private async assertCanManageContacts(
+        tx: Prisma.TransactionClient,
+        workspaceId: string,
+        userId: string,
+    ) {
+        const allowed = await workspaceUserCan(
+            tx,
+            workspaceId,
+            userId,
+            WorkspacePermission.MANAGE_REFERENCE_DATA,
+        );
+        if (!allowed) {
+            throw new AuthorizationError('You cannot invite or link contacts in this workspace');
+        }
+    }
+
+    private async notifyWithdrawnTenant(
+        tx: Prisma.TransactionClient,
+        replacedTenantUserId: string | null,
+        newTenantUserId: string | null,
+        tenancyId: string,
+        tenancyVersion: number,
+        unitName: string,
+    ) {
+        if (!replacedTenantUserId || replacedTenantUserId === newTenantUserId) return;
+        // Omit entityType/entityId so the notification carries no link to a
+        // tenancy page the withdrawn person can no longer open.
+        await rentalNotify(tx, replacedTenantUserId, {
+            type: 'HOUSING_UPDATED',
+            entityType: null,
+            entityId: null,
+            title: 'Tenancy invitation withdrawn',
+            body: `The landlord updated the tenant invitation for ${unitName}, so your pending invitation was withdrawn.`,
+            groupKey: `tenancy:${tenancyId}:withdrawn:${tenancyVersion}:${replacedTenantUserId}`,
+        });
+    }
+
+    /**
+     * Cancel an orphaned Housing-created pending ContactLinkRequest once no active
+     * tenancies still reference it. Ordinary contact requests (created from
+     * Settings -> Contacts, where `source !== 'HOUSING'`) are never cancelled here.
+     */
+    private async cleanupOrphanedHousingRequest(
+        tx: Prisma.TransactionClient,
+        workspaceId: string,
+        userId: string,
+        requestId: string | null | undefined,
+    ) {
+        if (!requestId) return;
+        const remainingTenancies = await tx.housingTenancy.count({
+            where: { pendingContactLinkRequestId: requestId, status: 'ACTIVE' },
+        });
+        if (remainingTenancies > 0) return;
+
+        const cancelled = await tx.contactLinkRequest.updateMany({
+            where: {
+                id: requestId,
+                requesterWorkspaceId: workspaceId,
+                status: ContactLinkRequestStatus.PENDING,
+                source: 'HOUSING',
+            },
+            data: {
+                status: ContactLinkRequestStatus.CANCELLED,
+                respondedAt: new Date(),
+            },
+        });
+        if (cancelled.count > 0) {
+            await tx.auditLog.create({
+                data: {
+                    userId,
+                    workspaceId,
+                    action: AuditAction.CONTACT_LINK_CANCELLED,
+                    resource: 'contact_link_request',
+                    resourceId: requestId,
+                },
+            });
+        }
+    }
+
+    private async prepareEmailInvite(
+        tx: Prisma.TransactionClient,
+        params: {
+            workspaceId: string;
+            userId: string;
+            inviteEmail: string;
+            inviteMessage?: string;
+        },
+    ) {
+        const { workspaceId, userId, inviteMessage } = params;
+        await this.assertCanManageContacts(tx, workspaceId, userId);
+
+        const normalized = params.inviteEmail.trim().toLowerCase();
+        await lockContactLinkEmail(tx, workspaceId, normalized);
+
+        const user = await tx.user.findFirst({
+            where: { email: { equals: normalized, mode: 'insensitive' } },
+            select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                email: true,
+                isActive: true,
+                emailVerified: true,
+            },
+        });
+
+        if (user && !user.isActive) {
+            throw new NotFoundError('No active user found with that email');
+        }
+        if (user && user.id === userId) {
+            throw new AppError('Choose a tenant other than yourself', 400, 'SELF_TENANCY');
+        }
+
+        // Short-circuit if the workspace already holds an active ContactLink
+        // whose authoritative `entryRecipient` is this exact user.
+        if (user) {
+            const linkedContact = await findLinkedContactForRecipient(tx, workspaceId, user.id);
+            if (linkedContact) {
+                return {
+                    kind: 'linked' as const,
+                    contactId: linkedContact.contactId,
+                    tenantUserId: user.id,
+                    recipientUser: user,
+                };
+            }
+        }
+
+        const now = Date.now();
+        const nextExpiresAt = new Date(
+            now + HOUSING_TENANT_INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000,
+        );
+        const existingPending = await tx.contactLinkRequest.findFirst({
+            where: {
+                requesterWorkspaceId: workspaceId,
+                recipientEmail: normalized,
+                status: ContactLinkRequestStatus.PENDING,
+            },
+        });
+
+        let request = existingPending;
+
+        if (request) {
+            await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${request.id}::uuid FOR UPDATE`;
+            // Refresh in place even if previously expired so earlier tenancies
+            // attached to this request stay linked instead of becoming orphaned,
+            // and never shorten an ordinary contact request's longer expiry.
+            const refreshedExpiry =
+                request.expiresAt.getTime() < nextExpiresAt.getTime()
+                    ? nextExpiresAt
+                    : request.expiresAt;
+            request = await tx.contactLinkRequest.update({
+                where: { id: request.id },
+                data: {
+                    expiresAt: refreshedExpiry,
+                    ...(inviteMessage?.trim() ? { message: inviteMessage.trim() } : {}),
+                    ...(user && !request.recipientUserId ? { recipientUserId: user.id } : {}),
+                },
+            });
+        } else {
+            const existingManual = await tx.contact.findFirst({
+                where: {
+                    workspaceId,
+                    isActive: true,
+                    contactLinkId: null,
+                    type: { not: 'STAFF' },
+                    email: { equals: normalized, mode: 'insensitive' },
+                },
+                select: { id: true },
+            });
+            request = await tx.contactLinkRequest.create({
+                data: {
+                    requesterUserId: userId,
+                    requesterWorkspaceId: workspaceId,
+                    requestedType: ContactType.CUSTOMER,
+                    requesterContactId: existingManual?.id ?? null,
+                    recipientEmail: normalized,
+                    recipientUserId: user?.id ?? null,
+                    message: inviteMessage?.trim() || null,
+                    source: 'HOUSING',
+                    expiresAt: nextExpiresAt,
+                },
+            });
+            await tx.auditLog.create({
+                data: {
+                    userId,
+                    workspaceId,
+                    action: AuditAction.CONTACT_LINK_REQUESTED,
+                    resource: 'contact_link_request',
+                    resourceId: request.id,
+                    details: {
+                        recipientEmail: normalized,
+                        recipientUserId: user?.id ?? null,
+                        requestedType: ContactType.CUSTOMER,
+                        via: 'housing_tenancy',
+                    } as any,
+                },
+            });
+        }
+
+        return {
+            kind: 'pending_request' as const,
+            request,
+            recipientUser: user,
+        };
+    }
+
+    private dispatchPostCommitSideEffects(
+        emails: Array<{ to: string; subject: string; html: string }>,
+        notifications: NotificationJobData[],
+    ) {
+        for (const job of notifications) {
+            NotificationsService.dispatch(job);
+        }
+        for (const mail of emails) {
+            sendEmail(mail).catch((err) =>
+                logger.error('Failed to send housing tenant invitation email', {
+                    to: mail.to,
+                    err,
+                }),
+            );
+        }
+    }
+
     async createTenancy(workspaceId: string, userId: string, input: TenancyInput) {
         const dto = tenancySchema.parse(input);
-        return withFinancialTransaction(this.prisma, async (tx) => {
-            await housingWorkspace(tx, workspaceId, userId, true);
+
+        const {
+            tenancy: created,
+            emails,
+            notifications,
+        } = await withFinancialTransaction(this.prisma, async (tx) => {
+            // Fresh per-attempt buffers so a transaction retry never double-sends emails.
+            const emails: Array<{ to: string; subject: string; html: string }> = [];
+            const notifications: NotificationJobData[] = [];
+
+            const ws = await housingWorkspace(tx, workspaceId, userId, true);
+            const wsProfile = await tx.workspaceProfile.findUnique({
+                where: { workspaceId },
+                select: { displayName: true },
+            });
+            const senderName = wsProfile?.displayName || ws.name;
+
+            // Lock the email advisory key BEFORE unit/request locks so concurrent
+            // creates across properties or concurrent acceptances never deadlock
+            // or slip between creating and bridging.
+            if (dto.inviteEmail) {
+                await lockContactLinkEmail(tx, workspaceId, dto.inviteEmail);
+            }
+
             const unit = await lockHousingUnit(tx, workspaceId, dto.unitId);
             if (unit.archivedAt || unit.property.archivedAt)
                 throw new NotFoundError('Available unit');
@@ -468,9 +793,33 @@ export class HousingService {
                 },
             });
             if (previous) throw new ConflictError('These dates overlap the unit’s tenancy history');
-            const tenantUserId = await this.recipient(tx, workspaceId, dto.contactId);
-            if (tenantUserId === userId)
-                throw new AppError('Choose a tenant other than yourself', 400, 'SELF_TENANCY');
+
+            let resolvedContactId = dto.contactId;
+            let tenantUserId: string | null = null;
+            let pendingContactLinkRequestId: string | null = null;
+            let pendingInviteOutcome: Awaited<
+                ReturnType<HousingService['prepareEmailInvite']>
+            > | null = null;
+
+            if (dto.inviteEmail) {
+                pendingInviteOutcome = await this.prepareEmailInvite(tx, {
+                    workspaceId,
+                    userId,
+                    inviteEmail: dto.inviteEmail,
+                    inviteMessage: dto.inviteMessage,
+                });
+                if (pendingInviteOutcome.kind === 'linked') {
+                    resolvedContactId = pendingInviteOutcome.contactId;
+                    tenantUserId = pendingInviteOutcome.tenantUserId;
+                } else {
+                    pendingContactLinkRequestId = pendingInviteOutcome.request.id;
+                }
+            } else {
+                tenantUserId = await this.recipient(tx, workspaceId, dto.contactId);
+                if (tenantUserId === userId)
+                    throw new AppError('Choose a tenant other than yourself', 400, 'SELF_TENANCY');
+            }
+
             const terms = {
                 startDate: dbDate(dto.startDate),
                 endDate: dto.endDate ? dbDate(dto.endDate) : null,
@@ -490,9 +839,10 @@ export class HousingService {
                     unitId: unit.id,
                     currency: unit.currency,
                     tenantName: dto.tenantName,
-                    contactId: dto.contactId,
+                    contactId: resolvedContactId,
                     tenantUserId,
                     invitationStatus: tenantUserId ? 'PENDING' : null,
+                    pendingContactLinkRequestId,
                     notes: dto.notes,
                     createdById: userId,
                 },
@@ -501,8 +851,81 @@ export class HousingService {
             await this.ensurePeriods(tx, tenancy, through);
             await audit(tx, workspaceId, userId, tenancy.id, 'HOUSING_TENANCY_CREATED', dto);
             await this.inviteNotice(tx, tenancy, housingLabel(unit));
-            return tenancy;
+
+            const appUrl = config.APP_URL.replace(/\/+$/, '');
+            const propertyName = unit.property.name;
+            const unitName = unit.name;
+
+            if (tenantUserId) {
+                const tenantUser = await tx.user.findUnique({
+                    where: { id: tenantUserId },
+                    select: { firstName: true, email: true, emailVerified: true },
+                });
+                if (tenantUser?.emailVerified) {
+                    emails.push({
+                        to: tenantUser.email,
+                        subject: `Review your tenancy for ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                        html: housingTenancyAssignedEmailTemplate({
+                            recipientName: tenantUser.firstName,
+                            senderName,
+                            propertyName,
+                            unitName,
+                            reviewUrl: `${appUrl}/rental-notices/${tenancy.id}`,
+                        }),
+                    });
+                }
+            } else if (pendingInviteOutcome?.kind === 'pending_request') {
+                const { request, recipientUser } = pendingInviteOutcome;
+                const cleanMessage = dto.inviteMessage?.trim() || null;
+                if (!recipientUser) {
+                    emails.push({
+                        to: request.recipientEmail,
+                        subject: `${senderName} invited you to your tenancy at ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                        html: housingTenantSignupEmailTemplate({
+                            senderName,
+                            propertyName,
+                            unitName,
+                            message: cleanMessage,
+                            signupUrl: `${appUrl}/signup?email=${encodeURIComponent(request.recipientEmail)}`,
+                            expiresAt: request.expiresAt,
+                            expiryDays: HOUSING_TENANT_INVITE_EXPIRY_DAYS,
+                        }),
+                    });
+                } else {
+                    notifications.push({
+                        userId: recipientUser.id,
+                        workspaceId,
+                        type: NotificationType.CONTACT_LINK_RECEIVED,
+                        title: `${senderName} wants to connect for a tenancy`,
+                        body: cleanMessage
+                            ? `${propertyName} · ${unitName} — ${cleanMessage}`
+                            : `${senderName} invited you to connect for ${propertyName} · ${unitName}.`,
+                        entityType: NotificationEntityType.CONTACT_LINK_REQUEST,
+                        entityId: request.id,
+                    });
+                    emails.push({
+                        to: recipientUser.email,
+                        subject: `${senderName} invited you to connect for ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                        html: housingTenantConnectEmailTemplate({
+                            recipientName: recipientUser.firstName,
+                            senderName,
+                            propertyName,
+                            unitName,
+                            message: cleanMessage,
+                            contactsUrl: `${appUrl}/settings?section=contacts`,
+                            expiresAt: request.expiresAt,
+                            expiryDays: HOUSING_TENANT_INVITE_EXPIRY_DAYS,
+                            needsVerification: !recipientUser.emailVerified,
+                        }),
+                    });
+                }
+            }
+
+            return { tenancy, emails, notifications };
         });
+
+        this.dispatchPostCommitSideEffects(emails, notifications);
+        return created;
     }
     async ensurePeriods(tx: Prisma.TransactionClient, tenancy: HousingTenancy, through: string) {
         if (tenancy.status !== 'ACTIVE') return;
@@ -530,37 +953,471 @@ export class HousingService {
         input: z.infer<typeof inviteSchema>,
     ) {
         const dto = inviteSchema.parse(input);
-        return withFinancialTransaction(this.prisma, async (tx) => {
-            await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE id = ${id}::uuid FOR UPDATE`;
-            const tenancy = await this.access(tx, id, userId, workspaceId, true);
-            if (tenancy.version !== dto.expectedVersion)
-                throw new ConflictError('The tenancy changed. Refresh first');
-            if (tenancy.invitationStatus === 'ACCEPTED')
-                throw new ConflictError(
-                    'An accepted tenant cannot be replaced. End this tenancy and create another',
-                );
-            const recipient = await this.recipient(tx, workspaceId, dto.contactId);
-            if (!recipient || recipient === userId)
-                throw new AppError(
-                    'This contact needs a verified, active tenant account',
-                    400,
-                    'TENANT_NOT_LINKED',
-                );
-            const changed = await tx.housingTenancy.update({
-                where: { id },
-                data: {
-                    contactId: dto.contactId,
-                    tenantUserId: recipient,
-                    invitationStatus: 'PENDING',
-                    version: { increment: 1 },
-                },
-            });
-            await audit(tx, workspaceId, userId, id, 'HOUSING_TENANT_INVITED', {
-                contactId: dto.contactId,
-            });
-            await this.inviteNotice(tx, changed, housingLabel(tenancy.unit));
-            return changed;
+
+        const preRead = await this.prisma.housingTenancy.findFirst({
+            where: { id, workspaceId },
+            select: {
+                pendingContactLinkRequest: { select: { id: true, recipientEmail: true } },
+            },
         });
+
+        const {
+            tenancy: updated,
+            emails,
+            notifications,
+        } = await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                // Fresh per-attempt buffers so a transaction retry never double-sends emails.
+                const emails: Array<{ to: string; subject: string; html: string }> = [];
+                const notifications: NotificationJobData[] = [];
+
+                // Canonical lock order: advisory locks (sorted by email) -> contact_link_requests -> housing_tenancies.
+                const lockEmails = Array.from(
+                    new Set(
+                        [
+                            preRead?.pendingContactLinkRequest?.recipientEmail
+                                ?.trim()
+                                .toLowerCase(),
+                            dto.inviteEmail?.trim().toLowerCase(),
+                        ].filter((e): e is string => Boolean(e)),
+                    ),
+                ).sort();
+                for (const emailToLock of lockEmails) {
+                    await lockContactLinkEmail(tx, workspaceId, emailToLock);
+                }
+                if (preRead?.pendingContactLinkRequest?.id) {
+                    await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${preRead.pendingContactLinkRequest.id}::uuid FOR UPDATE`;
+                }
+                await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE id = ${id}::uuid FOR UPDATE`;
+                const tenancy = await this.access(tx, id, userId, workspaceId, true);
+                if (tenancy.version !== dto.expectedVersion)
+                    throw new ConflictError('The tenancy changed. Refresh first');
+                if (tenancy.status !== 'ACTIVE')
+                    throw new ConflictError('Only an active tenancy can invite a tenant');
+                if (tenancy.invitationStatus === 'ACCEPTED')
+                    throw new ConflictError(
+                        'An accepted tenant cannot be replaced. End this tenancy and create another',
+                    );
+
+                const senderName = tenancy.workspace.profile?.displayName || tenancy.workspace.name;
+                const propertyName = tenancy.unit.property.name;
+                const unitName = tenancy.unit.name;
+                const unitLabel = housingLabel(tenancy.unit);
+                const appUrl = config.APP_URL.replace(/\/+$/, '');
+                const replacedTenantUserId =
+                    tenancy.invitationStatus === 'PENDING' ? tenancy.tenantUserId : null;
+                const previousRequestId = tenancy.pendingContactLinkRequestId;
+
+                if (dto.inviteEmail) {
+                    const outcome = await this.prepareEmailInvite(tx, {
+                        workspaceId,
+                        userId,
+                        inviteEmail: dto.inviteEmail,
+                        inviteMessage: dto.inviteMessage,
+                    });
+
+                    if (outcome.kind === 'linked') {
+                        const changed = await tx.housingTenancy.update({
+                            where: { id },
+                            data: {
+                                contactId: outcome.contactId,
+                                tenantUserId: outcome.tenantUserId,
+                                invitationStatus: 'PENDING',
+                                pendingContactLinkRequestId: null,
+                                version: { increment: 1 },
+                            },
+                        });
+                        await this.cleanupOrphanedHousingRequest(
+                            tx,
+                            workspaceId,
+                            userId,
+                            previousRequestId,
+                        );
+                        await this.notifyWithdrawnTenant(
+                            tx,
+                            replacedTenantUserId,
+                            outcome.tenantUserId,
+                            id,
+                            tenancy.version,
+                            unitLabel,
+                        );
+                        await audit(tx, workspaceId, userId, id, 'HOUSING_TENANT_INVITED', {
+                            contactId: outcome.contactId,
+                        });
+                        await this.inviteNotice(tx, changed, unitLabel);
+                        if (outcome.recipientUser.emailVerified) {
+                            emails.push({
+                                to: outcome.recipientUser.email,
+                                subject: `Review your tenancy for ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                                html: housingTenancyAssignedEmailTemplate({
+                                    recipientName: outcome.recipientUser.firstName,
+                                    senderName,
+                                    propertyName,
+                                    unitName,
+                                    reviewUrl: `${appUrl}/rental-notices/${id}`,
+                                }),
+                            });
+                        }
+                        return { tenancy: changed, emails, notifications };
+                    }
+
+                    const { request, recipientUser } = outcome;
+                    const cleanMessage = dto.inviteMessage?.trim() || null;
+                    // Clear any prior unaccepted invitation identity in the same
+                    // transaction so a replaced tenant can no longer accept.
+                    const changed = await tx.housingTenancy.update({
+                        where: { id },
+                        data: {
+                            contactId: null,
+                            tenantUserId: null,
+                            invitationStatus: null,
+                            pendingContactLinkRequestId: request.id,
+                            version: { increment: 1 },
+                        },
+                    });
+                    if (previousRequestId && previousRequestId !== request.id) {
+                        await this.cleanupOrphanedHousingRequest(
+                            tx,
+                            workspaceId,
+                            userId,
+                            previousRequestId,
+                        );
+                    }
+                    await this.notifyWithdrawnTenant(
+                        tx,
+                        replacedTenantUserId,
+                        null,
+                        id,
+                        tenancy.version,
+                        unitLabel,
+                    );
+                    await audit(tx, workspaceId, userId, id, 'HOUSING_TENANT_EMAIL_INVITED', {
+                        contactLinkRequestId: request.id,
+                        email: request.recipientEmail,
+                    });
+
+                    if (!recipientUser) {
+                        emails.push({
+                            to: request.recipientEmail,
+                            subject: `${senderName} invited you to your tenancy at ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                            html: housingTenantSignupEmailTemplate({
+                                senderName,
+                                propertyName,
+                                unitName,
+                                message: cleanMessage,
+                                signupUrl: `${appUrl}/signup?email=${encodeURIComponent(request.recipientEmail)}`,
+                                expiresAt: request.expiresAt,
+                                expiryDays: HOUSING_TENANT_INVITE_EXPIRY_DAYS,
+                            }),
+                        });
+                    } else {
+                        notifications.push({
+                            userId: recipientUser.id,
+                            workspaceId,
+                            type: NotificationType.CONTACT_LINK_RECEIVED,
+                            title: `${senderName} wants to connect for a tenancy`,
+                            body: cleanMessage
+                                ? `${propertyName} · ${unitName} — ${cleanMessage}`
+                                : `${senderName} invited you to connect for ${propertyName} · ${unitName}.`,
+                            entityType: NotificationEntityType.CONTACT_LINK_REQUEST,
+                            entityId: request.id,
+                        });
+                        emails.push({
+                            to: recipientUser.email,
+                            subject: `${senderName} invited you to connect for ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                            html: housingTenantConnectEmailTemplate({
+                                recipientName: recipientUser.firstName,
+                                senderName,
+                                propertyName,
+                                unitName,
+                                message: cleanMessage,
+                                contactsUrl: `${appUrl}/settings?section=contacts`,
+                                expiresAt: request.expiresAt,
+                                expiryDays: HOUSING_TENANT_INVITE_EXPIRY_DAYS,
+                                needsVerification: !recipientUser.emailVerified,
+                            }),
+                        });
+                    }
+                    return { tenancy: changed, emails, notifications };
+                }
+
+                const recipient = await this.recipient(tx, workspaceId, dto.contactId);
+                if (!recipient || recipient === userId)
+                    throw new AppError(
+                        'This contact needs a verified, active tenant account',
+                        400,
+                        'TENANT_NOT_LINKED',
+                    );
+                const changed = await tx.housingTenancy.update({
+                    where: { id },
+                    data: {
+                        contactId: dto.contactId,
+                        tenantUserId: recipient,
+                        invitationStatus: 'PENDING',
+                        pendingContactLinkRequestId: null,
+                        version: { increment: 1 },
+                    },
+                });
+                await this.cleanupOrphanedHousingRequest(
+                    tx,
+                    workspaceId,
+                    userId,
+                    previousRequestId,
+                );
+                await this.notifyWithdrawnTenant(
+                    tx,
+                    replacedTenantUserId,
+                    recipient,
+                    id,
+                    tenancy.version,
+                    unitLabel,
+                );
+                await audit(tx, workspaceId, userId, id, 'HOUSING_TENANT_INVITED', {
+                    contactId: dto.contactId,
+                });
+                await this.inviteNotice(tx, changed, unitLabel);
+
+                const tenantUser = await tx.user.findUnique({
+                    where: { id: recipient },
+                    select: { firstName: true, email: true, emailVerified: true },
+                });
+                if (tenantUser?.emailVerified) {
+                    emails.push({
+                        to: tenantUser.email,
+                        subject: `Review your tenancy for ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                        html: housingTenancyAssignedEmailTemplate({
+                            recipientName: tenantUser.firstName,
+                            senderName,
+                            propertyName,
+                            unitName,
+                            reviewUrl: `${appUrl}/rental-notices/${id}`,
+                        }),
+                    });
+                }
+                return { tenancy: changed, emails, notifications };
+            },
+            { label: 'housing-tenancy-invite' },
+        );
+
+        this.dispatchPostCommitSideEffects(emails, notifications);
+        return updated;
+    }
+
+    async resendTenantInvite(
+        id: string,
+        workspaceId: string,
+        userId: string,
+        input: z.infer<typeof tenancyVersionSchema>,
+    ) {
+        const dto = tenancyVersionSchema.parse(input);
+
+        const preRead = await this.prisma.housingTenancy.findFirst({
+            where: { id, workspaceId },
+            select: {
+                pendingContactLinkRequest: { select: { id: true, recipientEmail: true } },
+            },
+        });
+
+        const { tenancy: result, emails } = await withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                // Fresh per-attempt buffer so a transaction retry never double-sends emails.
+                const emails: Array<{ to: string; subject: string; html: string }> = [];
+
+                // Canonical lock order: advisory lock -> contact_link_requests -> housing_tenancies.
+                if (preRead?.pendingContactLinkRequest) {
+                    await lockContactLinkEmail(
+                        tx,
+                        workspaceId,
+                        preRead.pendingContactLinkRequest.recipientEmail,
+                    );
+                    await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${preRead.pendingContactLinkRequest.id}::uuid FOR UPDATE`;
+                }
+                await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE id = ${id}::uuid FOR UPDATE`;
+                const tenancy = await this.access(tx, id, userId, workspaceId, true);
+                if (tenancy.version !== dto.expectedVersion)
+                    throw new ConflictError('The tenancy changed. Refresh first');
+                if (tenancy.status !== 'ACTIVE' || tenancy.invitationStatus === 'ACCEPTED')
+                    throw new ConflictError('This tenancy no longer has a pending invitation');
+                if (
+                    tenancy.pendingContactLinkRequestId &&
+                    tenancy.pendingContactLinkRequestId !== preRead?.pendingContactLinkRequest?.id
+                ) {
+                    throw new ConflictError('The tenancy changed. Refresh first');
+                }
+
+                const senderName = tenancy.workspace.profile?.displayName || tenancy.workspace.name;
+                const propertyName = tenancy.unit.property.name;
+                const unitName = tenancy.unit.name;
+                const appUrl = config.APP_URL.replace(/\/+$/, '');
+
+                if (tenancy.pendingContactLinkRequestId) {
+                    await this.assertCanManageContacts(tx, workspaceId, userId);
+                    // Re-check status under lock: the recipient may have just accepted or declined.
+                    const liveReq = await tx.contactLinkRequest.findUnique({
+                        where: { id: tenancy.pendingContactLinkRequestId },
+                    });
+                    if (!liveReq || liveReq.status !== ContactLinkRequestStatus.PENDING) {
+                        throw new ConflictError('This invitation has already been answered');
+                    }
+
+                    const candidateExpiry = new Date(
+                        Date.now() + HOUSING_TENANT_INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000,
+                    );
+                    // Never shorten an ordinary contact request's longer remaining expiry.
+                    const refreshedExpiry =
+                        liveReq.expiresAt.getTime() > candidateExpiry.getTime()
+                            ? liveReq.expiresAt
+                            : candidateExpiry;
+                    const req = await tx.contactLinkRequest.update({
+                        where: { id: liveReq.id },
+                        data: { expiresAt: refreshedExpiry },
+                    });
+                    const changed = await tx.housingTenancy.update({
+                        where: { id },
+                        data: { version: { increment: 1 } },
+                    });
+                    await audit(tx, workspaceId, userId, id, 'HOUSING_TENANT_INVITE_RESENT', {
+                        contactLinkRequestId: req.id,
+                    });
+
+                    if (req.recipientUserId) {
+                        const user = await tx.user.findUnique({
+                            where: { id: req.recipientUserId },
+                            select: { firstName: true, email: true, emailVerified: true },
+                        });
+                        if (user) {
+                            emails.push({
+                                to: user.email,
+                                subject: `${senderName} invited you to connect for ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                                html: housingTenantConnectEmailTemplate({
+                                    recipientName: user.firstName,
+                                    senderName,
+                                    propertyName,
+                                    unitName,
+                                    message: req.message,
+                                    contactsUrl: `${appUrl}/settings?section=contacts`,
+                                    expiresAt: req.expiresAt,
+                                    expiryDays: HOUSING_TENANT_INVITE_EXPIRY_DAYS,
+                                    needsVerification: !user.emailVerified,
+                                }),
+                            });
+                        }
+                    } else {
+                        emails.push({
+                            to: req.recipientEmail,
+                            subject: `${senderName} invited you to your tenancy at ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                            html: housingTenantSignupEmailTemplate({
+                                senderName,
+                                propertyName,
+                                unitName,
+                                message: req.message,
+                                signupUrl: `${appUrl}/signup?email=${encodeURIComponent(req.recipientEmail)}`,
+                                expiresAt: req.expiresAt,
+                                expiryDays: HOUSING_TENANT_INVITE_EXPIRY_DAYS,
+                            }),
+                        });
+                    }
+                    return { tenancy: changed, emails };
+                }
+
+                if (tenancy.invitationStatus === 'PENDING' && tenancy.tenantUserId) {
+                    const changed = await tx.housingTenancy.update({
+                        where: { id },
+                        data: { version: { increment: 1 } },
+                    });
+                    await audit(tx, workspaceId, userId, id, 'HOUSING_TENANT_INVITE_RESENT', {
+                        tenantUserId: tenancy.tenantUserId,
+                    });
+                    await this.inviteNotice(tx, changed, housingLabel(tenancy.unit));
+                    const tenantUser = await tx.user.findUnique({
+                        where: { id: tenancy.tenantUserId },
+                        select: { firstName: true, email: true, emailVerified: true },
+                    });
+                    if (tenantUser?.emailVerified) {
+                        emails.push({
+                            to: tenantUser.email,
+                            subject: `Review your tenancy for ${propertyName} · ${unitName} on ${config.APP_NAME}`,
+                            html: housingTenancyAssignedEmailTemplate({
+                                recipientName: tenantUser.firstName,
+                                senderName,
+                                propertyName,
+                                unitName,
+                                reviewUrl: `${appUrl}/rental-notices/${id}`,
+                            }),
+                        });
+                    }
+                    return { tenancy: changed, emails };
+                }
+
+                throw new AppError('No pending invitation to resend', 400, 'NO_PENDING_INVITE');
+            },
+            { label: 'housing-tenancy-resend-invite' },
+        );
+
+        this.dispatchPostCommitSideEffects(emails, []);
+        return result;
+    }
+
+    async cancelTenantInvite(
+        id: string,
+        workspaceId: string,
+        userId: string,
+        input: z.infer<typeof tenancyVersionSchema>,
+    ) {
+        const dto = tenancyVersionSchema.parse(input);
+        const preRead = await this.prisma.housingTenancy.findFirst({
+            where: { id, workspaceId },
+            select: {
+                pendingContactLinkRequest: { select: { id: true, recipientEmail: true } },
+            },
+        });
+
+        return withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                if (preRead?.pendingContactLinkRequest) {
+                    await lockContactLinkEmail(
+                        tx,
+                        workspaceId,
+                        preRead.pendingContactLinkRequest.recipientEmail,
+                    );
+                    await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${preRead.pendingContactLinkRequest.id}::uuid FOR UPDATE`;
+                }
+                await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE id = ${id}::uuid FOR UPDATE`;
+                const tenancy = await this.access(tx, id, userId, workspaceId, true);
+                if (tenancy.version !== dto.expectedVersion)
+                    throw new ConflictError('The tenancy changed. Refresh first');
+                if (
+                    !tenancy.pendingContactLinkRequestId ||
+                    tenancy.pendingContactLinkRequest?.status !== ContactLinkRequestStatus.PENDING
+                )
+                    throw new AppError(
+                        'No pending email invitation to cancel',
+                        400,
+                        'NO_PENDING_INVITE',
+                    );
+
+                await this.assertCanManageContacts(tx, workspaceId, userId);
+                const requestId = tenancy.pendingContactLinkRequestId;
+                const changed = await tx.housingTenancy.update({
+                    where: { id },
+                    data: {
+                        pendingContactLinkRequestId: null,
+                        version: { increment: 1 },
+                    },
+                });
+
+                await this.cleanupOrphanedHousingRequest(tx, workspaceId, userId, requestId);
+
+                await audit(tx, workspaceId, userId, id, 'HOUSING_TENANT_INVITE_CANCELLED', {
+                    contactLinkRequestId: requestId,
+                });
+                return changed;
+            },
+            { label: 'housing-tenancy-cancel-invite' },
+        );
     }
     async respond(id: string, userId: string, accept: boolean) {
         return withFinancialTransaction(this.prisma, async (tx) => {
@@ -658,111 +1515,147 @@ export class HousingService {
         input: z.infer<typeof endTenancySchema>,
     ) {
         const dto = endTenancySchema.parse(input);
-        return withFinancialTransaction(this.prisma, async (tx) => {
-            // Same property -> unit -> tenancy order as creation.
-            const probe = await this.access(tx, id, userId, workspaceId, true);
-            await lockHousingUnit(tx, workspaceId, probe.unitId);
-            await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE id = ${id}::uuid FOR UPDATE`;
-            const tenancy = await this.access(tx, id, userId, workspaceId, true);
-            if (tenancy.status !== 'ACTIVE' || tenancy.version !== dto.expectedVersion)
-                throw new ConflictError('The tenancy changed. Refresh first');
-            const ws = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
-            if (
-                dto.endDate < isoDate(tenancy.startDate) ||
-                (dto.endDate !== isoDate(tenancy.startDate) &&
-                    dto.endDate > DateTime.now().setZone(ws.timezone).toISODate()!)
-            )
-                throw new AppError(
-                    'Use an actual move-out date between move-in and today',
-                    400,
-                    'INVALID_MOVE_OUT',
-                );
-            const finalAmount =
-                dto.finalPeriodAmount === undefined
-                    ? dto.endDate === (tenancy.endDate && isoDate(tenancy.endDate))
-                        ? tenancy.finalPeriodAmount
-                        : null
-                    : new Decimal(dto.finalPeriodAmount);
-            const terms = {
-                ...tenancy,
-                endDate: dbDate(dto.endDate),
-                finalPeriodAmount: finalAmount,
-            };
-            const schedule = monthlySchedule(terms, dto.endDate);
-            // Catch up any past periods before closing; never lose arrears.
-            await this.ensurePeriods(
-                tx,
-                { ...tenancy, endDate: terms.endDate, finalPeriodAmount: terms.finalPeriodAmount },
-                dto.endDate,
-            );
-            const periods = await tx.rentPeriod.findMany({
-                where: { tenancyId: id, cancelledAt: null },
-            });
-            for (const p of periods) {
-                const target = schedule.find(
-                    (s) => s.startDate.getTime() === p.startDate.getTime(),
-                );
-                const paid = await periodPaid(tx, p.id);
-                if (!target) {
-                    if (paid.gt(0))
-                        throw new ConflictError(
-                            'Future periods have payments. Resolve or reverse those receipts before ending the tenancy',
-                        );
-                    await tx.rentPeriod.update({
-                        where: { id: p.id },
-                        data: {
-                            cancelledAt: new Date(),
-                            adjustmentReason: dto.reason,
-                            version: { increment: 1 },
-                        },
-                    });
-                } else if (
-                    target.endDate.getTime() !== p.endDate.getTime() ||
-                    (dto.finalPeriodAmount !== undefined && isoDate(target.endDate) === dto.endDate)
-                ) {
-                    const finalCharge =
-                        dto.finalPeriodAmount !== undefined &&
-                        isoDate(target.endDate) === dto.endDate
-                            ? new Decimal(dto.finalPeriodAmount)
-                            : target.amount;
-                    if (paid.gt(finalCharge))
-                        throw new ConflictError(
-                            'The final charge is below payments already received. Resolve those receipts first',
-                        );
-                    await tx.rentPeriod.update({
-                        where: { id: p.id },
-                        data: {
-                            endDate: target.endDate,
-                            amount: finalCharge,
-                            adjustmentReason: dto.reason,
-                            version: { increment: 1 },
-                        },
-                    });
-                }
-            }
-            const updated = await tx.housingTenancy.update({
-                where: { id },
-                data: {
-                    status: dto.endDate === isoDate(tenancy.startDate) ? 'CANCELLED' : 'ENDED',
-                    actualEndDate: dbDate(dto.endDate),
-                    version: { increment: 1 },
-                },
-            });
-            await audit(tx, workspaceId, userId, id, 'HOUSING_TENANCY_ENDED', dto);
-            await rentalNotify(
-                tx,
-                tenancy.invitationStatus === 'ACCEPTED' ? tenancy.tenantUserId : null,
-                {
-                    type: 'HOUSING_UPDATED',
-                    entityType: 'HOUSING_TENANCY',
-                    entityId: id,
-                    title: 'Move-out recorded',
-                    body: `Move-out from ${housingLabel(tenancy.unit)} was recorded for ${dto.endDate}. Review the final rent balance.`,
-                    groupKey: `tenancy:${id}:end`,
-                },
-            );
-            return updated;
+        const preRead = await this.prisma.housingTenancy.findFirst({
+            where: { id, workspaceId },
+            select: {
+                pendingContactLinkRequest: { select: { id: true, recipientEmail: true } },
+            },
         });
+        return withFinancialTransaction(
+            this.prisma,
+            async (tx) => {
+                // Canonical lock order: advisory lock -> property/unit -> contact_link_requests -> tenancy.
+                if (preRead?.pendingContactLinkRequest) {
+                    await lockContactLinkEmail(
+                        tx,
+                        workspaceId,
+                        preRead.pendingContactLinkRequest.recipientEmail,
+                    );
+                }
+                const probe = await this.access(tx, id, userId, workspaceId, true);
+                await lockHousingUnit(tx, workspaceId, probe.unitId);
+                if (preRead?.pendingContactLinkRequest) {
+                    await tx.$queryRaw`SELECT id FROM contact_link_requests WHERE id = ${preRead.pendingContactLinkRequest.id}::uuid FOR UPDATE`;
+                }
+                await tx.$queryRaw`SELECT id FROM housing_tenancies WHERE id = ${id}::uuid FOR UPDATE`;
+                const tenancy = await this.access(tx, id, userId, workspaceId, true);
+                if (tenancy.status !== 'ACTIVE' || tenancy.version !== dto.expectedVersion)
+                    throw new ConflictError('The tenancy changed. Refresh first');
+                const ws = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+                if (
+                    dto.endDate < isoDate(tenancy.startDate) ||
+                    (dto.endDate !== isoDate(tenancy.startDate) &&
+                        dto.endDate > DateTime.now().setZone(ws.timezone).toISODate()!)
+                )
+                    throw new AppError(
+                        'Use an actual move-out date between move-in and today',
+                        400,
+                        'INVALID_MOVE_OUT',
+                    );
+                const finalAmount =
+                    dto.finalPeriodAmount === undefined
+                        ? dto.endDate === (tenancy.endDate && isoDate(tenancy.endDate))
+                            ? tenancy.finalPeriodAmount
+                            : null
+                        : new Decimal(dto.finalPeriodAmount);
+                const terms = {
+                    ...tenancy,
+                    endDate: dbDate(dto.endDate),
+                    finalPeriodAmount: finalAmount,
+                };
+                const schedule = monthlySchedule(terms, dto.endDate);
+                // Catch up any past periods before closing; never lose arrears.
+                await this.ensurePeriods(
+                    tx,
+                    {
+                        ...tenancy,
+                        endDate: terms.endDate,
+                        finalPeriodAmount: terms.finalPeriodAmount,
+                    },
+                    dto.endDate,
+                );
+                const periods = await tx.rentPeriod.findMany({
+                    where: { tenancyId: id, cancelledAt: null },
+                });
+                for (const p of periods) {
+                    const target = schedule.find(
+                        (s) => s.startDate.getTime() === p.startDate.getTime(),
+                    );
+                    const paid = await periodPaid(tx, p.id);
+                    if (!target) {
+                        if (paid.gt(0))
+                            throw new ConflictError(
+                                'Future periods have payments. Resolve or reverse those receipts before ending the tenancy',
+                            );
+                        await tx.rentPeriod.update({
+                            where: { id: p.id },
+                            data: {
+                                cancelledAt: new Date(),
+                                adjustmentReason: dto.reason,
+                                version: { increment: 1 },
+                            },
+                        });
+                    } else if (
+                        target.endDate.getTime() !== p.endDate.getTime() ||
+                        (dto.finalPeriodAmount !== undefined &&
+                            isoDate(target.endDate) === dto.endDate)
+                    ) {
+                        const finalCharge =
+                            dto.finalPeriodAmount !== undefined &&
+                            isoDate(target.endDate) === dto.endDate
+                                ? new Decimal(dto.finalPeriodAmount)
+                                : target.amount;
+                        if (paid.gt(finalCharge))
+                            throw new ConflictError(
+                                'The final charge is below payments already received. Resolve those receipts first',
+                            );
+                        await tx.rentPeriod.update({
+                            where: { id: p.id },
+                            data: {
+                                endDate: target.endDate,
+                                amount: finalCharge,
+                                adjustmentReason: dto.reason,
+                                version: { increment: 1 },
+                            },
+                        });
+                    }
+                }
+                const previousRequestId = tenancy.pendingContactLinkRequestId;
+                const updated = await tx.housingTenancy.update({
+                    where: { id },
+                    data: {
+                        status: dto.endDate === isoDate(tenancy.startDate) ? 'CANCELLED' : 'ENDED',
+                        actualEndDate: dbDate(dto.endDate),
+                        pendingContactLinkRequestId: null,
+                        version: { increment: 1 },
+                    },
+                });
+                // Move-out cancels an orphaned Housing-created contact invitation
+                // so it doesn't linger in the recipient's inbox (ordinary contact
+                // requests are untouched).
+                await this.cleanupOrphanedHousingRequest(
+                    tx,
+                    workspaceId,
+                    userId,
+                    previousRequestId,
+                );
+                await audit(tx, workspaceId, userId, id, 'HOUSING_TENANCY_ENDED', dto);
+                await rentalNotify(
+                    tx,
+                    tenancy.invitationStatus === 'ACCEPTED' ? tenancy.tenantUserId : null,
+                    {
+                        type: 'HOUSING_UPDATED',
+                        entityType: 'HOUSING_TENANCY',
+                        entityId: id,
+                        title: 'Move-out recorded',
+                        body: `Move-out from ${housingLabel(tenancy.unit)} was recorded for ${dto.endDate}. Review the final rent balance.`,
+                        groupKey: `tenancy:${id}:end`,
+                    },
+                );
+                return updated;
+            },
+            { label: 'housing-tenancy-end' },
+        );
     }
     async payment(id: string, workspaceId: string, userId: string, input: PaymentInput) {
         const dto = paymentSchema.parse(input);
