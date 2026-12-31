@@ -1463,7 +1463,8 @@ export class InvoicingService {
         }>,
     ): Promise<void> {
         const needed = stockFeaturesOf(items);
-        if (items.some((item) => item.productServiceId || item.taxId)) needed.add('INVOICING.CATALOG');
+        if (items.some((item) => item.productServiceId || item.taxId))
+            needed.add('INVOICING.CATALOG');
         await this.assertFeatures(workspaceId, userId, needed);
     }
 
