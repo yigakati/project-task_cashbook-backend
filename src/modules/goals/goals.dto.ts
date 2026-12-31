@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { bookFilterSchema } from '../targets/targets.dto';
 
 /** What a Decimal(20, 4) column holds: sixteen digits, then up to four places. */
 const decimal = z.string().trim()
@@ -92,6 +93,10 @@ export const updateGoalSchema = z.strictObject({
         amount: positive.optional(),
         openingAmount: decimal.optional(),
         openingDate: isoDate.optional(),
+        /** Books only, as is `cashbookIds`. */
+        metric: z.enum(['MONEY_IN', 'NET']).optional(),
+        /** Empty means every book in the workspace. */
+        cashbookIds: z.array(z.string().uuid()).max(200).optional(),
     }).refine((dto) => Object.keys(dto).length > 0, 'Nothing to change').optional(),
 }).refine((dto) => Object.keys(dto).length > 0, 'Nothing to change');
 
@@ -101,6 +106,7 @@ export const goalListQuerySchema = z.object({
     trackingMode: trackingMode.optional(),
     /** "me" = assigned to the viewer; "business" = assigned to nobody. */
     assignee: z.union([z.literal('me'), z.literal('business'), z.string().uuid()]).optional(),
+    cashbookId: bookFilterSchema.optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 

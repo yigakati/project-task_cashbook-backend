@@ -31,7 +31,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { assertAssignable } from '../targets/assignee';
 import { BusinessDate } from '../targets/target-progress';
 import { CreateTargetDto, UpdateTargetDto } from '../targets/targets.dto';
-import { SYSTEM, TargetsService, Viewer, formatAmount } from '../targets/targets.service';
+import { SYSTEM, TargetsService, Viewer, countsFrom, formatAmount } from '../targets/targets.service';
 import { GoalProgress, computeGoalProgress, daysInclusive, directionOf, isMilestoneDone, plain } from './goal-pace';
 import { isOneToOne, lockGoal, takeBack } from './goal-target-link';
 import {
@@ -131,6 +131,19 @@ export class GoalsService {
             ...(query.status !== 'all' && { status: query.status.toUpperCase() as GoalStatus }),
             ...(query.category && { category: query.category }),
             ...(query.trackingMode && { trackingMode: query.trackingMode }),
+            // Only a live target measures a goal, except on an archived goal,
+            // whose targets may have been archived along with it.
+            ...(query.cashbookId && {
+                AND: [
+                    { trackingMode: GoalTrackingMode.FINANCIAL },
+                    {
+                        OR: [
+                            { targets: { some: { ...countsFrom(query.cashbookId), archivedAt: null } } },
+                            { status: GoalStatus.ARCHIVED, targets: { some: countsFrom(query.cashbookId) } },
+                        ],
+                    },
+                ],
+            }),
         };
 
         // The viewer's own first, then the soonest deadline. Two slices, so the
@@ -167,6 +180,8 @@ export class GoalsService {
                     id: t.id,
                     name: t.name,
                     source: t.source,
+                    metric: t.metric,
+                    cashbooks: t.cashbooks,
                     currency: t.currency,
                     amount: t.amount,
                     achieved: t.progress.achieved,
@@ -1207,14 +1222,14 @@ export class GoalsService {
         return this.targets.createWithin(tx, workspaceId, viewer.userId, this.targetFor(goal, money, period, name), goal.id);
     }
 
-    /** Why an amount can't be changed through the goal, and what to do instead. */
+    /** Why its target can't be changed through the goal, and what to do instead. */
     private whyNotOneToOne(linked: Array<{ archivedAt: Date | null }>): string {
         const live = linked.filter((t) => !t.archivedAt).length;
         if (linked.length === 0) return 'This goal has no target to change. Add one first.';
-        if (live === 0) return 'Restore the target before changing its amount here.';
+        if (live === 0) return 'Restore the target before changing it here.';
         // One, but not the goal's main one: that was unlinked, or is archived.
-        if (live === 1) return 'Change the amount on the target itself.';
-        return 'This goal has more than one target. Change the amount on the target itself.';
+        if (live === 1) return 'Make this change on the target itself.';
+        return 'This goal has more than one target. Make this change on the target itself.';
     }
 
     private async takeTarget(tx: Tx, workspaceId: string, goal: GoalRow, targetId: string) {
