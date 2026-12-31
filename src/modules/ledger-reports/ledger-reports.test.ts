@@ -4,17 +4,21 @@
  * The numbers below are worked out by hand in the comments so a failure tells
  * you which side of the equation moved, not just that something differs.
  */
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { Prisma } from '@prisma/client';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { resetDatabase, testPrisma } from '../../test/setup';
 import { resolveService } from '../../test/container';
-import { createUser, createWorkspace, createCashbook, isoDate } from '../../test/factories';
+import { createUser, createWorkspace, createCashbook, createAccount, isoDate } from '../../test/factories';
 import { EntriesService } from '../entries/entries.service';
 import { ObligationsService } from '../cashbook-obligations/obligations.service';
 import { AccountsService } from '../accounts/accounts.service';
 import { LedgerReportsService } from './ledger-reports.service';
-import { provisionWorkspaceAccounting, ensureCashbookLedgerAccount } from '../../core/ledger/coa.seed';
+import {
+    provisionWorkspaceAccounting, ensureCashbookLedgerAccount, ensureWalletLedgerAccount,
+} from '../../core/ledger/coa.seed';
+import { PostingService } from '../../core/ledger/posting.service';
+import { buildOpeningBalanceJournal } from '../../core/ledger/rules/wallet.rules';
 
 const reports = () => resolveService(LedgerReportsService);
 const entries = () => resolveService(EntriesService);
@@ -102,6 +106,91 @@ async function buildScenario(): Promise<Scenario> {
         walletId: wallet.id,
     };
 }
+
+it('keeps both boundary days in all six reports across session time zones', async () => {
+    await resetDatabase();
+    const { id: userId } = await createUser();
+    const { id: workspaceId } = await createWorkspace(userId);
+    const book = await createCashbook(workspaceId, userId);
+    const wallet = await createAccount(workspaceId);
+    const period = { from: new Date('2026-01-01'), to: new Date('2026-01-31') };
+
+    // The prior day's equity belongs in opening cash, outside January earnings.
+    const ledgerAccountId = await testPrisma.$transaction(async (tx) => {
+        await provisionWorkspaceAccounting(tx, workspaceId, wallet.currency);
+        await ensureCashbookLedgerAccount(tx, book);
+        const id = await ensureWalletLedgerAccount(tx, wallet, 'ASSET');
+        await resolveService(PostingService).post(tx, buildOpeningBalanceJournal({
+            workspaceId, createdById: userId, accountId: wallet.id, accountName: wallet.name,
+            currency: wallet.currency, amount: '100.03', openedAt: new Date('2025-12-31'),
+        }));
+        return id;
+    });
+    const receivable = await obligations().createObligation(book.id, userId, {
+        type: 'RECEIVABLE', title: 'January invoice', totalAmount: '60.05', dueDate: isoDate(period.from),
+    });
+    await entries().createEntry(book.id, userId, {
+        type: 'EXPENSE', amount: '10.01', description: 'First day',
+        accountId: wallet.id, entryDate: isoDate(period.from),
+    });
+    await entries().createEntry(book.id, userId, {
+        type: 'INCOME', amount: '25.02', description: 'Last day payment',
+        accountId: wallet.id, entryDate: isoDate(period.to), obligationId: receivable.id,
+    });
+    await entries().createEntry(book.id, userId, {
+        type: 'INCOME', amount: '50', description: 'Next month',
+        accountId: wallet.id, entryDate: isoDate(new Date('2026-02-01')),
+    });
+
+    const run = (setZone: Prisma.Sql) => testPrisma.$transaction(async (tx) => {
+        await tx.$executeRaw(setZone);
+        const service = new LedgerReportsService(tx as unknown as PrismaClient);
+        const sheet = await service.balanceSheet(workspaceId, period.to, period.from);
+        const income = await service.incomeStatement(workspaceId, period);
+        const trial = await service.trialBalance(workspaceId, period.to);
+        const ledger = await service.generalLedger(workspaceId, ledgerAccountId, period);
+        const flow = await service.cashFlow(workspaceId, period);
+        const aging = await service.aging(workspaceId, 'RECEIVABLE', period.to);
+
+        for (const report of [sheet, income, trial, flow]) {
+            expect(report.mixedCurrency).toBe(false);
+            expect(report.byCurrency).toMatchObject([{ currency: 'UGX', outOfBalance: '0.0000' }]);
+        }
+        // Compare every report field except the wall-clock generation time.
+        return {
+            sheet: sheet.byCurrency[0].sections,
+            income: income.byCurrency[0].sections,
+            trial: trial.byCurrency[0].sections,
+            flow: flow.byCurrency[0].sections,
+            ledger, aging,
+        };
+    });
+
+    const utc = await run(Prisma.sql`SET LOCAL TIME ZONE 'UTC'`);
+    expect(utc.sheet.currentPeriodEarnings).toBe('15.0100');
+    expect(utc.sheet.totals).toEqual({ assets: '150.0700', liabilities: '35.0300', equity: '115.0400' });
+    const totals = { income: '25.0200', expenses: '10.0100', net: '15.0100' };
+    expect(utc.income.books).toMatchObject([{ cashbookId: book.id, totals }]);
+    expect(utc.income.consolidated.totals).toEqual(totals);
+    expect(utc.trial.accounts).toHaveLength(6);
+    expect(utc.trial.totals).toEqual({ debit: '160.0800', credit: '160.0800' });
+    expect(utc.ledger.openingBalance).toBe('100.0300');
+    expect(utc.ledger.closingBalance).toBe('115.0400');
+    expect(utc.ledger.lines).toMatchObject([
+        { entryDate: period.from, credit: '10.0100', runningBalance: '90.0200' },
+        { entryDate: period.to, debit: '25.0200', runningBalance: '115.0400' },
+    ]);
+    expect(utc.flow.netCashMovement).toBe('15.0100');
+    expect(utc.aging.items).toMatchObject([{
+        obligationId: receivable.id, dueDate: period.from, daysOverdue: 30,
+        bucket: '1-30 days', openBalance: '35.0300',
+    }]);
+    expect(utc.aging.totals.total).toBe('35.0300');
+    expect(utc.aging.controlVariance).toBe('0.0000');
+
+    expect(await run(Prisma.sql`SET LOCAL TIME ZONE 'Africa/Kampala'`)).toEqual(utc);
+    expect(await run(Prisma.sql`SET LOCAL TIME ZONE 'America/New_York'`)).toEqual(utc);
+});
 
 let scenario: Scenario;
 
