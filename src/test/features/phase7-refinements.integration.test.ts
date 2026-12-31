@@ -265,7 +265,7 @@ describe('modules included by default are locked ON', () => {
         const { user, cookie } = await owner();
         const ws = await createWorkspace(user.id, { features: 'PLATFORM_DEFAULTS' });
         const admin = await superAdminMemberOf(ws.id);
-        for (const key of ['OBLIGATIONS', 'TARGETS'] as const) {
+        for (const key of ['OBLIGATIONS', 'TARGETS', 'GOALS'] as const) {
             for (const c of [cookie, admin.cookie]) {
                 const res = await patchFeatures(c, ws.id, { changes: [{ featureKey: key, enabled: false }] });
                 expect(res.status).toBe(403);

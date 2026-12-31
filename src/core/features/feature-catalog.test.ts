@@ -22,9 +22,9 @@ const onByDefault = (type: 'PERSONAL' | 'BUSINESS') =>
     ).map((d) => d.key);
 
 describe('feature catalog shape', () => {
-    it('defines exactly the 21 canonical keys, each once, in catalog order', () => {
+    it('defines exactly the 22 canonical keys, each once, in catalog order', () => {
         expect(FEATURE_CATALOG.map((d) => d.key)).toEqual([...FEATURE_KEYS]);
-        expect(new Set(FEATURE_KEYS).size).toBe(21);
+        expect(new Set(FEATURE_KEYS).size).toBe(22);
     });
 
     it('lists every parent before its children, and every dependency before its dependents', () => {
@@ -116,6 +116,7 @@ describe('workspace-type defaults (doc §2.2)', () => {
             'OBLIGATIONS',
             'OBLIGATIONS.PEER_LINKS',
             'TARGETS',
+            'GOALS',
             // Saved ON "with parent" — inert while the parent is off.
             'INVOICING.CATALOG',
             'INVENTORY.STOCK_TRANSFERS',
@@ -125,8 +126,8 @@ describe('workspace-type defaults (doc §2.2)', () => {
     it('includes the same top-level defaults for a business, with Invoicing and Accounting selectable', () => {
         const topLevel = (type: 'PERSONAL' | 'BUSINESS') =>
             onByDefault(type).filter((k) => !isSubFeature(k));
-        expect(topLevel('BUSINESS')).toEqual(['CASHBOOKS', 'OBLIGATIONS', 'TARGETS']);
-        expect(topLevel('PERSONAL')).toEqual(['CASHBOOKS', 'OBLIGATIONS', 'TARGETS']);
+        expect(topLevel('BUSINESS')).toEqual(['CASHBOOKS', 'OBLIGATIONS', 'TARGETS', 'GOALS']);
+        expect(topLevel('PERSONAL')).toEqual(['CASHBOOKS', 'OBLIGATIONS', 'TARGETS', 'GOALS']);
         for (const k of [
             'INVOICING',
             'ACCOUNTING',

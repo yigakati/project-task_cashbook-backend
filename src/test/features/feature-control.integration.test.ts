@@ -197,8 +197,8 @@ describe('migration 0043_dynamic_feature_control', () => {
                 expect(platform).toHaveLength(21);
                 const byKey = new Map(platform.map((p) => [p.key, p]));
                 // 0043 seeded the catalog as it was then; 0044 brings it to
-                // today's (asserted in the 0044 tests).
-                for (const d of FEATURE_CATALOG) {
+                // today's (asserted in the 0044 tests), and 0046 adds GOALS.
+                for (const d of FEATURE_CATALOG.filter((f) => f.key !== 'GOALS')) {
                     expect(byKey.get(d.key), d.key).toEqual({
                         key: d.key,
                         parent_key: d.parentKey,
@@ -248,7 +248,7 @@ describe('FeatureBootstrapService', () => {
         });
 
         expect(await bootstrap.run()).toBe(1);
-        expect(await testPrisma.platformFeature.count()).toBe(21);
+        expect(await testPrisma.platformFeature.count()).toBe(22);
         expect(
             await testPrisma.platformFeature.findUnique({
                 where: { key: 'TICKETING.MEMBERSHIPS' },
@@ -263,7 +263,7 @@ describe('FeatureBootstrapService', () => {
         });
 
         expect(await bootstrap.run()).toBe(0);
-        expect(await testPrisma.platformFeature.count()).toBe(21);
+        expect(await testPrisma.platformFeature.count()).toBe(22);
     });
 });
 
@@ -292,11 +292,11 @@ describe('default feature seeding at workspace creation', () => {
     it('skips business-only features for a personal workspace and is idempotent', async () => {
         const owner = await createUser();
         const ws = await personalWorkspace(owner.id);
-        expect(await seedDefaultWorkspaceFeatures(testPrisma, ws.id, 'PERSONAL')).toBe(14);
+        expect(await seedDefaultWorkspaceFeatures(testPrisma, ws.id, 'PERSONAL')).toBe(15);
         expect(await seedDefaultWorkspaceFeatures(testPrisma, ws.id, 'PERSONAL')).toBe(0);
 
         const rows = await featureRows(ws.id);
-        expect(Object.keys(rows)).toHaveLength(14);
+        expect(Object.keys(rows)).toHaveLength(15);
         expect(rows.TICKETING).toBeUndefined();
         expect(rows.TIME_ATTENDANCE).toBeUndefined();
         for (const [key, enabled] of Object.entries(catalogDefaults('PERSONAL'))) {
@@ -361,16 +361,26 @@ describe('backfillWorkspaceFeatures', () => {
             },
         });
 
+        await testPrisma.goal.create({
+            data: {
+                workspaceId: landlord.id,
+                title: 'Fill every unit',
+                trackingMode: 'MILESTONE',
+                startDate: new Date('2026-01-01'),
+                createdById: owner.id,
+            },
+        });
+
         const first = await backfillWorkspaceFeatures(testPrisma, { batchSize: 2 });
         expect(first.workspaces).toBe(3);
         expect(first.platformRowsInserted).toBe(0);
         // Inserted ON from data: shop INVENTORY; personal INVOICING.CATALOG,
-        // INVOICING, OBLIGATIONS, PROJECTS_TASKS. (TICKETING and the landlord's
-        // HOUSING already had rows.)
-        expect(first.rowsFromData).toBe(5);
+        // INVOICING, OBLIGATIONS, PROJECTS_TASKS; landlord GOALS. (TICKETING and
+        // the landlord's HOUSING already had rows.)
+        expect(first.rowsFromData).toBe(6);
 
         const shopRows = await featureRows(shop.id);
-        expect(Object.keys(shopRows)).toHaveLength(21);
+        expect(Object.keys(shopRows)).toHaveLength(22);
         expect(shopRows.INVENTORY).toMatchObject({ enabled: true, source: 'MIGRATION_DATA' });
         expect(shopRows['INVENTORY.STOCK_TRANSFERS']).toMatchObject({
             enabled: true,
@@ -388,7 +398,8 @@ describe('backfillWorkspaceFeatures', () => {
         expect(await isTicketingEnabled(testPrisma, shop.id)).toBe(true);
 
         const personalRows = await featureRows(personal.id);
-        expect(Object.keys(personalRows)).toHaveLength(14);
+        expect(Object.keys(personalRows)).toHaveLength(15);
+        expect(personalRows.GOALS).toMatchObject({ enabled: true, source: 'DEFAULT' });
         expect(personalRows['INVOICING.CATALOG']).toMatchObject({
             enabled: true,
             source: 'MIGRATION_DATA',
@@ -403,7 +414,9 @@ describe('backfillWorkspaceFeatures', () => {
         expect(personalRows.TICKETING).toBeUndefined();
 
         // An existing choice is never overwritten, even with data present.
-        expect((await featureRows(landlord.id)).HOUSING).toMatchObject({
+        const landlordRows = await featureRows(landlord.id);
+        expect(landlordRows.GOALS).toMatchObject({ enabled: true, source: 'MIGRATION_DATA' });
+        expect(landlordRows.HOUSING).toMatchObject({
             enabled: false,
             source: 'USER_TOGGLE',
         });

@@ -2,7 +2,13 @@ import { revokeAppleCredential } from '../auth/apple.provider';
 import { injectable, inject } from 'tsyringe';
 import { createHash, randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
-import { AccountDeletionSource, AccountDeletionStatus, Prisma, PrismaClient } from '@prisma/client';
+import {
+    AccountDeletionSource,
+    AccountDeletionStatus,
+    GoalStatus,
+    Prisma,
+    PrismaClient,
+} from '@prisma/client';
 import { config, superAdminEmails } from '../../config';
 import { getRedisClient } from '../../config/redis';
 import { sendEmail } from '../../config/email';
@@ -746,10 +752,28 @@ export class AccountDeletionService {
                         where: { userId: user.id },
                         data: { userId: null },
                     });
-                    // Their own targets in other businesses can never move again.
+                    // Their own targets and goals in other businesses can never
+                    // move again. One moment for both, so a goal that is
+                    // restored can bring its targets back; goals first, the
+                    // order everything else locks them in.
+                    const archivedAt = new Date();
+                    for (const status of [
+                        GoalStatus.ACTIVE,
+                        GoalStatus.PAUSED,
+                        GoalStatus.COMPLETED,
+                    ]) {
+                        await tx.goal.updateMany({
+                            where: { assigneeId: user.id, status },
+                            data: {
+                                status: GoalStatus.ARCHIVED,
+                                archivedFromStatus: status,
+                                archivedAt,
+                            },
+                        });
+                    }
                     await tx.target.updateMany({
                         where: { assigneeId: user.id, archivedAt: null },
-                        data: { archivedAt: new Date() },
+                        data: { archivedAt },
                     });
                     await tx.referralAgent.updateMany({
                         where: { userId: user.id, isActive: true },

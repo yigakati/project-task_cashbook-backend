@@ -891,3 +891,25 @@ export function targetAlertEmailTemplate(params: {
         ].join(''),
     );
 }
+
+// ─── Goals ─────────────────────────────────────────────
+
+/** A goal alert: achieved, or its deadline is close. */
+export function goalAlertEmailTemplate(params: {
+    firstName: string;
+    title: string;
+    body: string;
+    url: string;
+}): string {
+    return shell(
+        escapeHtml(params.title),
+        [
+            para(`Hi ${escapeHtml(params.firstName)},`),
+            para(escapeHtml(params.body)),
+            button(params.url, 'Open goal'),
+            small(
+                `You get these because email alerts are on for this goal in ${config.APP_NAME}. A manager can turn them off in the goal's settings.`,
+            ),
+        ].join(''),
+    );
+}

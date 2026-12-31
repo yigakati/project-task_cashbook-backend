@@ -36,6 +36,10 @@ model User {
   targetsCreated           Target[]                 @relation("TargetCreator")
   targetsAssigned          Target[]                 @relation("TargetAssignee")
   targetContributions      TargetContribution[]     @relation("TargetContributionRecorder")
+  goalsCreated             Goal[]                   @relation("GoalCreator")
+  goalsAssigned            Goal[]                   @relation("GoalAssignee")
+  goalMilestonesCompleted  GoalMilestone[]          @relation("GoalMilestoneCompleter")
+  goalCheckIns             GoalCheckIn[]            @relation("GoalCheckInRecorder")
   loginHistory             LoginHistory[]
   ownedWorkspaces          Workspace[]              @relation("WorkspaceOwner")
   workspaceMemberships     WorkspaceMember[]
@@ -284,6 +288,7 @@ model Workspace {
   attachments                 Attachment[]                 @relation("WorkspaceAttachments")
   storageRequests             StorageQuotaRequest[]
   targets                     Target[]
+  goals                       Goal[]
   contactLinksAsA             ContactLink[]                @relation("ContactLinkWorkspaceA")
   contactLinksAsB             ContactLink[]                @relation("ContactLinkWorkspaceB")
   contactLinkRequestsOut      ContactLinkRequest[]         @relation("ContactLinkRequestRequester")
@@ -2363,6 +2368,7 @@ model Project {
   tasks         Task[]
   timeEntries   TimeEntry[]
   expenseClaims TaskExpenseClaim[]
+  goals         Goal[]
 
   @@index([workspaceId])
   @@index([status])
@@ -3269,6 +3275,8 @@ enum NotificationType {
   TARGET_ACHIEVED
   TARGET_ENDED
   TARGET_REMINDER
+  GOAL_DEADLINE_SOON
+  GOAL_ACHIEVED
 }
 
 /// What a notification points at, so it can link to something other than a task
@@ -3292,6 +3300,7 @@ enum NotificationEntityType {
   CONTACT_LINK_REQUEST
   STORAGE_QUOTA_REQUEST
   TARGET
+  GOAL
 }
 
 model Notification {
@@ -4278,6 +4287,9 @@ model Target {
   repeats             Boolean      @default(false)
   /// The period this one continues, for recurring targets.
   previousId          String?      @unique @map("previous_id") @db.Uuid
+  /// The goal this target measures, if any. Null is a standalone target. The
+  /// next period of a repeating target starts standalone.
+  goalId              String?      @map("goal_id") @db.Uuid
   alertsEnabled       Boolean      @default(true) @map("alerts_enabled")
   /// Also email the alerts, not just show them in the app.
   emailAlerts         Boolean      @default(false) @map("email_alerts")
@@ -4300,12 +4312,15 @@ model Target {
   createdBy     User                 @relation("TargetCreator", fields: [createdById], references: [id])
   previous      Target?              @relation("TargetRollover", fields: [previousId], references: [id], onDelete: SetNull)
   next          Target?              @relation("TargetRollover")
+  goal          Goal?                @relation("GoalTargets", fields: [goalId], references: [id], onDelete: SetNull)
+  primaryOfGoal Goal?                @relation("GoalPrimaryTarget")
   cashbooks     TargetCashbook[]
   contributions TargetContribution[]
 
   @@index([workspaceId, archivedAt])
   @@index([assigneeId])
   @@index([repeats, endDate])
+  @@index([goalId])
   @@map("targets")
 }
 
@@ -4341,6 +4356,152 @@ model TargetContribution {
   @@index([targetId, date])
   @@index([recordedById])
   @@map("target_contributions")
+}
+
+// ─── Goals ─────────────────────────────────────────────
+//
+// What somebody wants to get done and why, with one of three ways to tell how
+// far along it is (docs/goals-architecture.md). Money is never tracked here: a
+// FINANCIAL goal is measured by the Target(s) linked to it.
+
+enum GoalCategory {
+  PURCHASE
+  SAVINGS
+  BUSINESS
+  HEALTH
+  LEARNING
+  PERSONAL
+  CUSTOM
+}
+
+enum GoalTrackingMode {
+  /// Measured by its linked target(s), in the workspace currency.
+  FINANCIAL
+  /// A number that is not money ("Read 24 books"), moved by check-ins.
+  METRIC
+  /// A checklist, or simply done / not done.
+  MILESTONE
+}
+
+enum GoalStatus {
+  ACTIVE
+  PAUSED
+  COMPLETED
+  ARCHIVED
+}
+
+enum GoalMetricDirection {
+  /// The number has to go up to reach the goal.
+  INCREASE
+  /// The number has to come down ("88 kg to 80 kg").
+  DECREASE
+}
+
+enum GoalCheckInKind {
+  ADDITION
+  REDUCTION
+}
+
+model Goal {
+  id                     String               @id @default(uuid()) @db.Uuid
+  workspaceId            String               @map("workspace_id") @db.Uuid
+  title                  String
+  description            String?
+  category               GoalCategory         @default(CUSTOM)
+  trackingMode           GoalTrackingMode     @map("tracking_mode")
+  status                 GoalStatus           @default(ACTIVE)
+  /// Business dates in the workspace's timezone, both inclusive. A FINANCIAL
+  /// goal always has a target date, because its target needs an end.
+  startDate              DateTime             @map("start_date") @db.Date
+  targetDate             DateTime?            @map("target_date") @db.Date
+  why                    String?
+  obstacle               String?
+  obstaclePlan           String?              @map("obstacle_plan")
+  /// Set for one person's goal. Every linked target is for the same person,
+  /// so a goal can never show somebody totals from books they cannot open.
+  assigneeId             String?              @map("assignee_id") @db.Uuid
+  /// The target kept in step with this goal while it is the only live one.
+  primaryTargetId        String?              @unique @map("primary_target_id") @db.Uuid
+  linkedProjectId        String?              @map("linked_project_id") @db.Uuid
+  metricUnit             String?              @map("metric_unit")
+  metricStartValue       Decimal?             @map("metric_start_value") @db.Decimal(20, 4)
+  metricTargetValue      Decimal?             @map("metric_target_value") @db.Decimal(20, 4)
+  metricDirection        GoalMetricDirection  @default(INCREASE) @map("metric_direction")
+  alertsEnabled          Boolean              @default(true) @map("alerts_enabled")
+  /// Also email the alerts, not just show them in the app.
+  emailAlerts            Boolean              @default(false) @map("email_alerts")
+  /// When it first got to 100%; also what keeps the news to one notification.
+  achievedAt             DateTime?            @map("achieved_at")
+  deadlineSoonNotifiedAt DateTime?            @map("deadline_soon_notified_at")
+  archivedAt             DateTime?            @map("archived_at")
+  /// The status it had when archived, so restoring brings that back.
+  archivedFromStatus     GoalStatus?          @map("archived_from_status")
+  createdById            String               @map("created_by_id") @db.Uuid
+  createdAt              DateTime             @default(now()) @map("created_at")
+  updatedAt              DateTime             @updatedAt @map("updated_at")
+
+  workspace     Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  assignee      User?           @relation("GoalAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  createdBy     User            @relation("GoalCreator", fields: [createdById], references: [id])
+  primaryTarget Target?         @relation("GoalPrimaryTarget", fields: [primaryTargetId], references: [id], onDelete: SetNull)
+  linkedProject Project?        @relation(fields: [linkedProjectId], references: [id], onDelete: SetNull)
+  targets       Target[]        @relation("GoalTargets")
+  milestones    GoalMilestone[]
+  checkIns      GoalCheckIn[]
+
+  @@index([workspaceId, status])
+  @@index([assigneeId])
+  @@index([linkedProjectId])
+  @@index([status, targetDate])
+  @@map("goals")
+}
+
+/// A step towards a goal. With `autoThresholdPercent` it is a checkpoint that
+/// ticks itself once the goal's progress gets there.
+model GoalMilestone {
+  id                   String    @id @default(uuid()) @db.Uuid
+  goalId               String    @map("goal_id") @db.Uuid
+  title                String
+  sortOrder            Int       @map("sort_order")
+  autoThresholdPercent Int?      @map("auto_threshold_percent")
+  completedAt          DateTime? @map("completed_at")
+  /// Who ticked it; null when it ticked itself.
+  completedById        String?   @map("completed_by_id") @db.Uuid
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  goal        Goal  @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  completedBy User? @relation("GoalMilestoneCompleter", fields: [completedById], references: [id], onDelete: SetNull)
+
+  /// One checkpoint per percentage; steps without one are unconstrained,
+  /// since NULLs stay distinct.
+  @@unique([goalId, autoThresholdPercent])
+  @@index([goalId, sortOrder])
+  @@index([completedById])
+  @@map("goal_milestones")
+}
+
+/// A change in a METRIC goal's number, on a business date. Changes rather than
+/// readings: start value plus additions less reductions is the same whatever
+/// order they were recorded in.
+model GoalCheckIn {
+  id           String          @id @default(uuid()) @db.Uuid
+  goalId       String          @map("goal_id") @db.Uuid
+  date         DateTime        @db.Date
+  kind         GoalCheckInKind @default(ADDITION)
+  /// Always positive; the kind carries the sign.
+  value        Decimal         @db.Decimal(20, 4)
+  note         String?         @db.VarChar(280)
+  recordedById String          @map("recorded_by_id") @db.Uuid
+  createdAt    DateTime        @default(now()) @map("created_at")
+  updatedAt    DateTime        @updatedAt @map("updated_at")
+
+  goal       Goal @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  recordedBy User @relation("GoalCheckInRecorder", fields: [recordedById], references: [id])
+
+  @@index([goalId, date])
+  @@index([recordedById])
+  @@map("goal_check_ins")
 }
 
 // Housing is a dated occupancy register, independent of inventory quantities.

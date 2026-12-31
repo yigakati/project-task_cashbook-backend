@@ -62,6 +62,7 @@ const PROBES: Partial<Record<FeatureKeyId, Probe>> = {
     OBLIGATIONS: { method: 'get', path: (f) => `/api/v1/cashbooks/${f.book}/obligations` },
     'OBLIGATIONS.PEER_LINKS': { method: 'post', path: (f) => `/api/v1/cashbooks/${f.book}/peer-links` },
     TARGETS: { method: 'get', path: (f) => ws(f, '/targets') },
+    GOALS: { method: 'get', path: (f) => ws(f, '/goals') },
     INVOICING: { method: 'get', path: (f) => ws(f, '/invoices/reports/summary') },
     'INVOICING.CATALOG': { method: 'get', path: (f) => ws(f, '/catalog/taxes') },
     ACCOUNTING: { method: 'get', path: (f) => ws(f, '/chart-of-accounts') },
@@ -90,7 +91,7 @@ const GUARDED_BY_PARENT_ROUTER: Partial<Record<FeatureKeyId, FeatureKeyId>> = {
     'TICKETING.MEMBERSHIPS': 'TICKETING',
 };
 /** Top-level modules every business is given (platform default ON, published). */
-const LOCKED: ReadonlySet<FeatureKeyId> = new Set(['OBLIGATIONS', 'TARGETS']);
+const LOCKED: ReadonlySet<FeatureKeyId> = new Set(['OBLIGATIONS', 'TARGETS', 'GOALS']);
 
 async function cookieFor(user: { id: string; email: string }) {
     const { config } = await import('../../config');

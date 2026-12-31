@@ -11,6 +11,7 @@ vi.mock('../config', () => ({
 import {
     contactInviteSignupEmailTemplate,
     formatInviteExpirySentence,
+    goalAlertEmailTemplate,
     housingTenancyAssignedEmailTemplate,
     housingTenantConnectEmailTemplate,
     housingTenantSignupEmailTemplate,
@@ -136,5 +137,17 @@ describe('emailTemplates — HTML escaping, dynamic expiry wording, and invite l
         });
         expect(assignedHtml).toContain('Acme &lt;Homes&gt;');
         expect(assignedHtml).toContain('Sunset &amp; Palms · Unit 02');
+    });
+
+    it('escapes a goal title written by a member', () => {
+        const html = goalAlertEmailTemplate({
+            firstName: '<b>Alice</b>',
+            title: 'Goal achieved: <script>alert(1)</script>',
+            body: 'All 3 steps are done. <img src=x>',
+            url: 'https://app.inchange.test/goals/1',
+        });
+        expect(html).not.toMatch(/<script>|<img src=x|<b>Alice/);
+        expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+        expect(html).toContain('href="https://app.inchange.test/goals/1"');
     });
 });
