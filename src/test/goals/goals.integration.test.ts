@@ -263,7 +263,7 @@ describe('one goal and one target move together (§3.2)', () => {
         expect(await goalOf(s, goal.id)).toMatchObject({ title: 'Just the car', isOneToOne: true });
     });
 
-    it('says why the amount cannot be changed through the goal', async () => {
+    it('says why the target cannot be changed through the goal', async () => {
         const s = await shop();
         const goal = ok(await post(s, money()), 201);
         const path = `${s.path}/goals/${goal.id}`;
@@ -275,15 +275,15 @@ describe('one goal and one target move together (§3.2)', () => {
         const target = (id: string, what: string) => s.owner.api('post', `${s.path}/targets/${id}/${what}`);
 
         ok(await target(goal.primaryTargetId, 'archive'), 200);
-        expect(await why()).toBe('Restore the target before changing its amount here.');
+        expect(await why()).toBe('Restore the target before changing it here.');
         ok(await target(goal.primaryTargetId, 'restore'), 200);
 
         const other = await standalone(s);
         ok(await s.owner.api('post', `${path}/targets`, { existingTargetId: other.id }), 201);
-        expect(await why()).toBe('This goal has more than one target. Change the amount on the target itself.');
+        expect(await why()).toBe('This goal has more than one target. Make this change on the target itself.');
         // The one left was never the goal's main target, so its amount is its own.
         ok(await s.owner.api('delete', `${path}/targets/${goal.primaryTargetId}`), 200);
-        expect(await why()).toBe('Change the amount on the target itself.');
+        expect(await why()).toBe('Make this change on the target itself.');
         ok(await s.owner.api('delete', `${path}/targets/${other.id}`), 200);
         expect(await why()).toBe('This goal has no target to change. Add one first.');
     });
@@ -1475,5 +1475,202 @@ describe("the books, whatever time zone the database's session is in", () => {
             expect(series.map((p) => [p.date, p.actual])).toEqual(counted);
         }
         expect(seen.goal.progress.financial?.achieved).toBe('111.00');
+    });
+});
+
+describe('which books a goal and its targets count (§3.2, §6.1)', () => {
+    const named = (...books: Array<{ id: string; name: string }>) => books.map(({ id, name }) => ({ id, name }));
+    const names = (rows: Array<{ title?: string; name?: string }>) => rows.map((r) => r.title ?? r.name).sort();
+    const list = async (s: Shop, what: 'goals' | 'targets', query: string) =>
+        names(ok(await s.owner.api('get', `${s.path}/${what}?${query}`), 200));
+
+    /** Three books, with 250 in the shop, 500 less 100 spent online, and nothing in rentals. */
+    async function threeBooks() {
+        const s = await shop();
+        const [main, online, rentals] = [
+            await createCashbook(s.id, s.owner.id, { name: 'Main Shop' }),
+            await createCashbook(s.id, s.owner.id, { name: 'Online Store' }),
+            await createCashbook(s.id, s.owner.id, { name: 'Rentals' }),
+        ];
+        const entry = (cashbookId: string, amount: string, type: 'INCOME' | 'EXPENSE' = 'INCOME') => testPrisma.entry.create({
+            data: {
+                cashbookId, createdById: s.owner.id, type, amount, description: 'x', status: 'POSTED',
+                entryDate: DateTime.now().setZone(ZONE).set({ hour: 0, minute: 1 }).toJSDate(),
+            },
+        });
+        await entry(main.id, '250');
+        await entry(online.id, '500');
+        await entry(online.id, '100', 'EXPENSE');
+        return { s, main, online, rentals, entry };
+    }
+    const sales = (target: object = {}, over: object = {}) =>
+        money({ title: 'Sales', category: 'BUSINESS', ...over }, { source: 'BOOKS', amount: '1000', ...target });
+    const reached = async (s: Shop, id: string) => {
+        const goal = await goalOf(s, id);
+        return {
+            percent: goal.progress.percent,
+            checkpoints: goal.milestones
+                .filter((m: { completed: boolean }) => m.completed)
+                .map((m: { autoThresholdPercent: number }) => m.autoThresholdPercent),
+        };
+    };
+
+    it('changes them through the goal, and measures it again at once', async () => {
+        const { s, main, online } = await threeBooks();
+        const goal = ok(await post(s, sales({ cashbookIds: [online.id] }, { autoGenerateQuartiles: true })), 201);
+        expect(await reached(s, goal.id)).toEqual({ percent: 50, checkpoints: [25, 50] });
+        const change = async (target: object) => ok(await s.owner.api('patch', `${s.path}/goals/${goal.id}`, { target }), 200);
+        const stamped = async () => (await testPrisma.goalMilestone.findMany({
+            where: { goalId: goal.id, completedAt: { not: null } }, orderBy: { sortOrder: 'asc' },
+        })).map((m) => m.autoThresholdPercent);
+
+        const both = await change({ cashbookIds: [main.id, online.id] });
+        expect(both.linkedTargets[0].cashbooks).toHaveLength(2);
+        expect(both.linkedTargets[0].cashbooks).toEqual(expect.arrayContaining(named(main, online)));
+        expect(await reached(s, goal.id)).toEqual({ percent: 75, checkpoints: [25, 50, 75] });
+        expect(await stamped()).toEqual([25, 50, 75]);
+
+        // What was spent now counts: 75 is no longer true, and was never earned.
+        expect((await change({ metric: 'NET' })).linkedTargets[0].metric).toBe('NET');
+        expect(await reached(s, goal.id)).toEqual({ percent: 65, checkpoints: [25, 50] });
+        expect(await stamped()).toEqual([25, 50]);
+
+        await change({ cashbookIds: [main.id] });
+        expect(await reached(s, goal.id)).toEqual({ percent: 25, checkpoints: [25] });
+        expect(await stamped()).toEqual([25]);
+
+        // None named is every book again.
+        expect((await change({ cashbookIds: [], metric: 'MONEY_IN' })).linkedTargets[0]).toMatchObject({ cashbooks: [], metric: 'MONEY_IN' });
+        expect(await reached(s, goal.id)).toEqual({ percent: 75, checkpoints: [25, 50, 75] });
+        expect(await targetOf(s, goal.primaryTargetId)).toMatchObject({ cashbooks: [], metric: 'MONEY_IN' });
+    });
+
+    it('refuses books on a target recorded by hand, from elsewhere, or with Targets off, and changes nothing', async () => {
+        const { s, main, online } = await threeBooks();
+        const other = await shop(s.owner);
+        const theirs = await createCashbook(other.id, s.owner.id);
+        const byHand = ok(await post(s, money()), 201);
+        const goal = ok(await post(s, sales({ cashbookIds: [online.id] })), 201);
+        const change = (id: string, body: object) => s.owner.api('patch', `${s.path}/goals/${id}`, body);
+
+        no(await change(byHand.id, { title: 'Later', target: { cashbookIds: [main.id] } }), 400, 'INVALID_SOURCE_FIELD');
+        no(await change(byHand.id, { title: 'Later', target: { metric: 'NET' } }), 400, 'INVALID_SOURCE_FIELD');
+        for (const cashbookIds of [[theirs.id], [main.id, theirs.id], [missing]]) {
+            no(await change(goal.id, { title: 'Later', target: { cashbookIds } }), 400, 'INVALID_CASHBOOK');
+        }
+        no(await change(goal.id, { target: { cashbookIds: ['x'] } }), 400, 'VALIDATION_ERROR');
+        no(await change(goal.id, { target: { metric: 'PROFIT' } }), 400, 'VALIDATION_ERROR');
+        no(await change(goal.id, { target: {} }), 400, 'VALIDATION_ERROR');
+        await switchOff(s, 'TARGETS');
+        refused(await change(goal.id, { title: 'Later', target: { cashbookIds: [main.id] } }), 'TARGETS');
+        refused(await change(goal.id, { title: 'Later', target: { metric: 'NET' } }), 'TARGETS');
+
+        expect((await goalOf(s, byHand.id)).title).toBe('Buy a car');
+        expect(await goalOf(s, goal.id)).toMatchObject({
+            title: 'Sales', linkedTargets: [{ name: 'Sales', metric: 'MONEY_IN', cashbooks: named(online) }],
+        });
+    });
+
+    it('says in the list what each target counts', async () => {
+        const { s, online } = await threeBooks();
+        ok(await post(s, sales({ cashbookIds: [online.id], metric: 'NET' })), 201);
+        ok(await post(s, money()), 201);
+        const goals = ok(await s.owner.api('get', `${s.path}/goals`), 200) as Array<{ title: string; linkedTargets: object[] }>;
+        const linked = (title: string) => goals.find((g) => g.title === title)!.linkedTargets;
+        expect(linked('Sales')).toEqual([expect.objectContaining({ source: 'BOOKS', metric: 'NET', cashbooks: named(online) })]);
+        expect(linked('Buy a car')).toEqual([expect.objectContaining({ source: 'MANUAL', metric: 'MONEY_IN', cashbooks: [] })]);
+    });
+
+    it('filters targets by the book they name, or by counting every book', async () => {
+        const { s, main, online, rentals } = await threeBooks();
+        const target = (name: string, over: object = {}) => standalone(s, { name, source: 'BOOKS', ...over });
+        await target('Everything');
+        await target('Main', { cashbookIds: [main.id] });
+        await target('Main and online', { cashbookIds: [main.id, online.id] });
+        await standalone(s, { name: 'By hand' });
+        const old = await target('Old', { cashbookIds: [main.id] });
+        ok(await s.owner.api('post', `${s.path}/targets/${old.id}/archive`), 200);
+
+        expect(await list(s, 'targets', '')).toEqual(['By hand', 'Everything', 'Main', 'Main and online']);
+        expect(await list(s, 'targets', 'cashbookId=all_books')).toEqual(['Everything']);
+        expect(await list(s, 'targets', `cashbookId=${main.id}`)).toEqual(['Main', 'Main and online']);
+        expect(await list(s, 'targets', `cashbookId=${online.id}`)).toEqual(['Main and online']);
+        expect(await list(s, 'targets', `cashbookId=${rentals.id}`)).toEqual([]);
+        expect(await list(s, 'targets', `cashbookId=${main.id}&status=archived`)).toEqual(['Old']);
+        expect(await list(s, 'targets', `cashbookId=${main.id}&status=all`)).toEqual(['Main', 'Main and online', 'Old']);
+        expect(await list(s, 'targets', `cashbookId=${missing}`)).toEqual([]);
+        no(await s.owner.api('get', `${s.path}/targets?cashbookId=main`), 400, 'VALIDATION_ERROR');
+    });
+
+    it('filters goals by the books their live targets count', async () => {
+        const { s, main, online, rentals } = await threeBooks();
+        const goal = async (title: string, target: object, over: object = {}) => ok(await post(s, sales(target, { title, ...over })), 201);
+        await goal('Everything', {});
+        await goal('Main', { cashbookIds: [main.id] });
+        await goal('By hand', { source: 'MANUAL' });
+        ok(await post(s, books()), 201);
+        const two = await goal('Online, then rentals', { cashbookIds: [online.id] });
+        const added = ok(await s.owner.api('post', `${s.path}/goals/${two.id}/targets`, {
+            target: { amount: '10', source: 'BOOKS', cashbookIds: [rentals.id] },
+        }), 201);
+        const away = await goal('Put away', { cashbookIds: [main.id] });
+        ok(await s.owner.api('post', `${s.path}/goals/${away.id}/archive`, { linkedTargetsAction: 'ARCHIVE_TARGETS' }), 200);
+
+        expect(await list(s, 'goals', 'cashbookId=all_books')).toEqual(['Everything']);
+        expect(await list(s, 'goals', `cashbookId=${main.id}`)).toEqual(['Main']);
+        expect(await list(s, 'goals', `cashbookId=${online.id}`)).toEqual(['Online, then rentals']);
+        expect(await list(s, 'goals', `cashbookId=${rentals.id}`)).toEqual(['Online, then rentals']);
+        expect(await list(s, 'goals', `cashbookId=${main.id}&status=archived`)).toEqual(['Put away']);
+        expect(await list(s, 'goals', `cashbookId=${main.id}&status=all`)).toEqual(['Main', 'Put away']);
+        expect(await list(s, 'goals', `cashbookId=${main.id}&trackingMode=METRIC`)).toEqual([]);
+        no(await s.owner.api('get', `${s.path}/goals?cashbookId=main`), 400, 'VALIDATION_ERROR');
+
+        // A target put away no longer measures a goal that goes on without it.
+        const second = added.linkedTargets.find((t: { id: string }) => t.id !== two.primaryTargetId);
+        ok(await s.owner.api('post', `${s.path}/targets/${second.id}/archive`), 200);
+        expect(await list(s, 'goals', `cashbookId=${rentals.id}`)).toEqual([]);
+    });
+
+    it('does not widen what somebody sees', async () => {
+        const { s, main } = await threeBooks();
+        const member = await memberOf(s);
+        ok(await post(s, sales({ cashbookIds: [main.id] })), 201);
+        ok(await post(s, sales({ cashbookIds: [main.id] }, { title: 'Mine', assigneeId: member.id })), 201);
+        for (const what of ['goals', 'targets']) {
+            const seen = ok(await member.api('get', `${s.path}/${what}?cashbookId=${main.id}`), 200);
+            expect(names(seen)).toEqual(['Mine']);
+        }
+    });
+
+    it.each(['archived', 'deleted'] as const)('keeps counting only the books it names when one is %s', async (how) => {
+        const { s, main, online, rentals, entry } = await threeBooks();
+        const goal = ok(await post(s, sales({ cashbookIds: [rentals.id] })), 201);
+        await entry(rentals.id, '100');
+        if (how === 'archived') {
+            ok(await s.owner.api('post', `/cashbooks/${rentals.id}/archive`, { archive: true }), 200);
+        } else {
+            await testPrisma.cashbook.update({ where: { id: rentals.id }, data: { isActive: false } });
+        }
+
+        // Not one of the other books' 750 is let in.
+        const still = { cashbooks: named(rentals), progress: { achieved: '100.00', percent: 10 } };
+        expect(await testPrisma.targetCashbook.count({ where: { targetId: goal.primaryTargetId } })).toBe(1);
+        expect(await targetOf(s, goal.primaryTargetId)).toMatchObject(still);
+        expect((await goalOf(s, goal.id)).linkedTargets[0]).toMatchObject(still);
+        expect(await list(s, 'goals', `cashbookId=${rentals.id}`)).toEqual(['Sales']);
+
+        // Editing the rest of the scope can keep it, from either side.
+        const change = (path: string, body: object) => s.owner.api('patch', `${s.path}${path}`, body);
+        const viaGoal = (cashbookIds: string[]) => change(`/goals/${goal.id}`, { target: { cashbookIds } });
+        ok(await viaGoal([rentals.id, main.id]), 200);
+        const kept = ok(await change(`/targets/${goal.primaryTargetId}`, { cashbookIds: [rentals.id, online.id] }), 200);
+        expect(kept.cashbooks).toEqual(expect.arrayContaining(named(rentals, online)));
+        expect(kept.progress.achieved).toBe('600.00');
+
+        // Once left out, a deleted book is gone for good. An archived one still belongs to the workspace.
+        ok(await viaGoal([online.id]), 200);
+        const again = await viaGoal([rentals.id]);
+        if (how === 'archived') ok(again, 200);
+        else no(again, 400, 'INVALID_CASHBOOK');
     });
 });
