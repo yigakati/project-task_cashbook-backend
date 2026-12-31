@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { bookFilterSchema } from '../targets/targets.dto';
 
 /** What a Decimal(20, 4) column holds: sixteen digits, then up to four places. */
 const decimal = z.string().trim()
@@ -18,7 +19,18 @@ const title = z.string().trim().min(1, 'Give the goal a title').max(120);
 const text = (max: number) => z.string().trim().max(max, `Keep this under ${max} characters`).nullable();
 const milestoneTitle = z.string().trim().min(1, 'Say what the step is').max(200);
 
-const category = z.enum(['PURCHASE', 'SAVINGS', 'BUSINESS', 'HEALTH', 'LEARNING', 'PERSONAL', 'CUSTOM']);
+/** The seven values a category could once have. An app that has not been updated yet still sends them. */
+const FORMER_CATEGORIES = new Map([
+    ['SAVINGS', 'Savings'], ['PURCHASE', 'Purchase'], ['BUSINESS', 'Business'], ['HEALTH', 'Health'],
+    ['LEARNING', 'Learning'], ['PERSONAL', 'Personal'], ['CUSTOM', 'Other'],
+]);
+/** Any words of their own, kept in the case they were typed. */
+const category = z.string()
+    .transform((value) => {
+        const name = value.trim().replace(/\s+/g, ' ');
+        return FORMER_CATEGORIES.get(name) ?? name;
+    })
+    .pipe(z.string().min(1, 'Give the category a name').max(60, 'Keep the category to 60 characters'));
 const trackingMode = z.enum(['FINANCIAL', 'METRIC', 'MILESTONE']);
 const metricUnit = z.string().trim().min(1, 'Say what you are counting').max(40);
 const metricDirection = z.enum(['INCREASE', 'DECREASE']);
@@ -41,7 +53,7 @@ const targetFields = z.strictObject({
 export const createGoalSchema = z.object({
     title,
     trackingMode,
-    category: category.default('CUSTOM'),
+    category: category.default('Other'),
     description: text(2000).optional(),
     /** Defaults to today, in the workspace's timezone. */
     startDate: isoDate.optional(),
@@ -92,6 +104,10 @@ export const updateGoalSchema = z.strictObject({
         amount: positive.optional(),
         openingAmount: decimal.optional(),
         openingDate: isoDate.optional(),
+        /** Books only, as is `cashbookIds`. */
+        metric: z.enum(['MONEY_IN', 'NET']).optional(),
+        /** Empty means every book in the workspace. */
+        cashbookIds: z.array(z.string().uuid()).max(200).optional(),
     }).refine((dto) => Object.keys(dto).length > 0, 'Nothing to change').optional(),
 }).refine((dto) => Object.keys(dto).length > 0, 'Nothing to change');
 
@@ -101,6 +117,7 @@ export const goalListQuerySchema = z.object({
     trackingMode: trackingMode.optional(),
     /** "me" = assigned to the viewer; "business" = assigned to nobody. */
     assignee: z.union([z.literal('me'), z.literal('business'), z.string().uuid()]).optional(),
+    cashbookId: bookFilterSchema.optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 

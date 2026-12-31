@@ -35,6 +35,24 @@ side can take the other, or a target's recorded amounts, with it.
 **Money is never stored on a goal.** A FINANCIAL goal has no amount column. The amount, the opening
 amount and everything recorded live on its target(s), so there is one figure and nothing to reconcile.
 
+### Categories
+
+A category is whatever people call it: "Savings", "Real Estate", "School Fees". It is text in
+`goals.category`, 1 to 60 characters, `Other` when nobody said. The app suggests some to start from (§11),
+but nothing here limits a goal to them.
+
+- **Tidied up on the way in.** Spaces around it go, and any run of white space inside becomes one space. The
+  case it was typed in is kept.
+- **Spelt one way across a workspace.** Categories are the same whatever their case. A goal that is put in a
+  category another goal already has takes that goal's spelling, so "real estate" joins "Real Estate". A
+  goal that is alone in its category can have the spelling corrected.
+- **The seven fixed values from before** (`SAVINGS`, `PURCHASE`, `BUSINESS`, `HEALTH`, `LEARNING`,
+  `PERSONAL`, `CUSTOM`) became "Savings", "Purchase", "Business", "Health", "Learning", "Personal" and "Other" in
+  `0047_goal_custom_categories`. An app that has not been updated yet still sends them, so a category that
+  is exactly one of those, in capitals, is read as its new name.
+- **One of them means something.** A target made for a goal in "Business", however that is written, counts
+  the books unless told otherwise (§3.1).
+
 ### Rules the database enforces
 
 | Constraint | Rule |
@@ -191,7 +209,7 @@ inside the same transaction, so a refused target leaves nothing behind.
 | Target field | Value |
 |---|---|
 | name, period, assignee, alerts | from the goal |
-| `source` | `target.source`, else `BOOKS` for category `BUSINESS`, else `MANUAL` |
+| `source` | `target.source`, else `BOOKS` for the category "Business" in any case, else `MANUAL` |
 | amount, opening amount, working days, books, `metric`, `remindToRecord` | from `target` |
 | `repeats` | always off: a goal ends |
 
@@ -207,13 +225,15 @@ not archived**. While that holds, an edit to either is made to both, in one tran
 | `title` | `name` |
 | `startDate` | period start |
 | `targetDate` | period end |
-| `target.amount`, `target.openingAmount`, `target.openingDate` (accepted by `PATCH /goals/:id`) | the same |
+| `target.amount`, `target.openingAmount`, `target.openingDate`, and for a target counted from the books `target.metric`, `target.cashbookIds` (accepted by `PATCH /goals/:id`) | the same |
 
 - Only a field that actually changed is copied. Changing the title never touches the period.
 - If either side refuses the change (a recorded amount would fall outside the new period, say) neither
   changes, and the caller gets the target's own error.
-- With several live targets, or none, the goal's title and dates are its own, and an amount cannot be
-  changed through the goal (`GOAL_NOT_ONE_TO_ONE`): it would not say which target.
+- With several live targets, or none, the goal's title and dates are its own, and nothing in `target` can
+  be changed through the goal (`GOAL_NOT_ONE_TO_ONE`): it would not say which target.
+- A change of books or of what counts measures the goal again at once: checkpoints it no longer reaches are
+  taken back, and ones it now passes are ticked (§2.5).
 - Alert settings are copied at creation only. The goal's switches are for goal news, the target's for pace
   alerts and reminders.
 
@@ -221,6 +241,11 @@ not archived**. While that holds, an edit to either is made to both, in one tran
 editing, archiving, restoring or deleting a target, and correcting an amount recorded on it. Two people
 editing the two ends at once wait for each other rather than deadlock. Recording a new amount locks only
 the target, because it can never take anything back from the goal.
+
+**Which books.** A `BOOKS` target counts the books named in `cashbooks`, or every book in the workspace when
+there are none. Archiving or deleting a named book (books are only ever marked, never removed) leaves it on
+the target, with its name and what it recorded, so a target can never widen to every book by itself. A
+deleted book can stay when the target is edited; it cannot be added to one.
 
 ### 3.3 The same person
 
@@ -290,7 +315,8 @@ The same rules as Targets, on the same two permissions.
 | Change or delete a check-in | whoever recorded it while they can still record, or `MANAGE_TARGETS` |
 
 - A goal that does not exist, is in another workspace, or is not yours to see all answer the same `404`.
-- A list filter never widens what someone sees.
+- A list filter never widens what someone sees. Nor does the list of `categories` that comes with it: a
+  category that only other people's goals are in is not mentioned.
 - A personal workspace has one person, so its goals have no assignee (`INVALID_ASSIGNEE`).
 
 ---
@@ -321,7 +347,7 @@ in the workspace's timezone.
 
 | Method and path | Body or query | Success |
 |---|---|---|
-| `GET /` | `status`, `category`, `trackingMode`, `assignee`, `limit` | `200` `{ data: GoalSummary[], today, canManage }` |
+| `GET /` | `status`, `category`, `trackingMode`, `assignee`, `cashbookId`, `limit` | `200` `{ data: GoalSummary[], today, canManage, categories: string[] }` |
 | `POST /` | `CreateGoal` | `201` `GoalDetail` |
 | `GET /:goalId` | | `200` `GoalDetail` |
 | `PATCH /:goalId` | `UpdateGoal` | `200` `GoalDetail` |
@@ -344,10 +370,20 @@ Archiving an archived goal, and restoring one that is not, succeed and change no
 ### 6.1 List filters
 
 - `status`: `active` (default), `paused`, `completed`, `archived`, `all` (including archived).
-- `category`, `trackingMode`: one value of the enum.
+- `category`: goals in this category, whatever its case. Any text of 1 to 60 characters, tidied up like the
+  category of a goal (§1).
+- `trackingMode`: one value of the enum.
 - `assignee`: `me`, `business` (nobody's), or a user id.
+- `cashbookId`: only money goals counted from the books. `all_books` for those with a target that counts
+  every book, or a book's id for those with a target that names it. Only live targets are looked at, except on
+  an archived goal, whose targets may have been archived with it. An id that isn't one of the workspace's
+  books matches nothing. `GET /targets` takes the same filter for its own list.
 - `limit`: 1–100, default 50. The viewer's own goals come first, then the soonest deadline; the ones with
   no deadline are last.
+
+`categories` in the answer is what the category filter offers: every category among the goals the viewer may
+see, whatever their status and whatever the filters, so changing tabs never loses one. Each is there once
+whatever its case, in alphabetical order.
 
 ### 6.2 Requests
 
@@ -355,7 +391,7 @@ Archiving an archived goal, and restoring one that is not, succeed and change no
 interface CreateGoal {
     title: string;                       // 1–120, the same limit as a target's name
     trackingMode: 'FINANCIAL' | 'METRIC' | 'MILESTONE';
-    category?: GoalCategory;             // CUSTOM
+    category?: string;                   // 1–60, "Other"; §1
     description?: string | null;         // 2,000
     startDate?: string;                  // today
     targetDate?: string | null;          // required for FINANCIAL
@@ -395,7 +431,11 @@ interface UpdateGoal {                   // at least one field
     status?: 'ACTIVE' | 'PAUSED' | 'COMPLETED';
     trackingMode?: 'METRIC' | 'MILESTONE';                   // only with no target linked
     metricUnit?; metricStartValue?; metricTargetValue?; metricDirection?;
-    target?: { amount?: string; openingAmount?: string; openingDate?: string };  // one-to-one only
+    target?: {                                               // one-to-one only
+        amount?: string; openingAmount?: string; openingDate?: string;
+        metric?: 'MONEY_IN' | 'NET';                         // books only
+        cashbookIds?: string[];                              // books only; [] is every book
+    };
 }
 
 // POST /:goalId/targets
@@ -419,7 +459,7 @@ interface GoalSummary {
     canManage: boolean;                                      // MANAGE_TARGETS
     canRecord: boolean;                                      // may tick steps and check in; false when archived
     primaryTargetId: string | null;
-    isOneToOne: boolean;                                     // §3.2 applies: the amount can be edited here
+    isOneToOne: boolean;                                     // §3.2 applies: the target can be edited here
     progress: GoalProgress;
     milestoneCounts: { total: number; completed: number };
     linkedTargets: LinkedTarget[];
@@ -429,6 +469,8 @@ interface GoalSummary {
 
 interface LinkedTarget {
     id; name; source; currency; amount; achieved; remaining; percent; status;
+    metric: 'MONEY_IN' | 'NET';
+    cashbooks: Array<{ id: string; name: string }>;          // empty: every book, or not counted from the books
     startDate; endDate; archivedAt; isPrimary: boolean;
 }
 
@@ -457,7 +499,8 @@ interface Milestone { id; title; sortOrder; autoThresholdPercent; completed: boo
 interface CheckIn { id; date; kind; value; note; recordedBy: Person; createdAt; updatedAt; canEdit: boolean }
 ```
 
-`GET /targets` and `GET /targets/:id` gain one field, `goal: { id, title, category } | null`.
+`GET /targets` and `GET /targets/:id` gain one field, `goal: { id, title, category } | null`,
+with the category as the goal has it.
 
 `sortOrder` in a milestone `PATCH` is the position to move it to, from 0. The others close up around it.
 
@@ -553,6 +596,7 @@ Paused, completed and archived goals are skipped. One goal failing is logged and
 | File | What is in it |
 |---|---|
 | `prisma/migrations/0046_goals/migration.sql` | tables, constraints, notification types, the `GOALS` row |
+| `prisma/migrations/0047_goal_custom_categories/migration.sql` | categories from seven fixed values to any text, and their index |
 | `src/modules/goals/goal-pace.ts` | every calculation in §2; pure, no database |
 | `src/modules/goals/goals.dto.ts` | the request bodies and queries in §6 |
 | `src/modules/goals/goals.service.ts` | the rules in §2.5–§4 and §7 |
@@ -563,6 +607,7 @@ Paused, completed and archived goals are skipped. One goal failing is logged and
 | `src/jobs/goalsScheduler.ts` | the hourly pass |
 | `src/modules/goals/goal-pace.unit.test.ts` | §2, without a database |
 | `src/test/goals/goals.integration.test.ts` | the behaviour in this document, against Postgres |
+| `src/test/goals/categories-migration.test.ts` | goals from `0046` through `0047` |
 
 ---
 
@@ -575,6 +620,8 @@ Paused, completed and archived goals are skipped. One goal failing is logged and
 - With a target that counts what is left after costs (`NET`), or amounts recorded by hand beside the books,
   a lower figure can be real spending. A corrected book entry then takes nothing back from the goal by
   itself; changing the goal or its target asks again.
+- Two goals saved at the same moment can each bring their own spelling of a new category. They are listed as
+  one and found together; the older goal's spelling is the one shown and reused.
 - A goal archived with `KEEP_UNLINKED` before it was achieved shows 0% (§3.5).
 - After an upgrade a goal is measured by money only; its old metric values and check-ins are kept but not
   counted.
@@ -589,11 +636,13 @@ Built with the app's existing Vega design system. Every screen and badge sits be
 
 **The wizard** (one question per screen, back always available, nothing saved until the end):
 
-1. *What do you want to get done?* Title and category.
+1. *What do you want to get done?* Title and category. The category is a text field with suggestions under it
+   to tap: the workspace's own `categories` first, then the starters Savings, Purchase, Business, Health,
+   Learning and Personal that are not among them. Typing something new is always allowed.
 2. *How will you know?* Three cards, with one preselected by the rules below: an amount of money, a number,
    or a list of steps.
 3. The details of that choice. Money: amount, already have, and whether it is recorded by hand or counted
-   from the books. Number: unit, where you are, where you want to be. Steps: add them.
+   from the books, and then from which. Number: unit, where you are, where you want to be. Steps: add them.
 4. *By when?* Required for money, optional otherwise.
 5. *Why does it matter, and what could get in the way?* Optional: `why`, `obstacle`, `obstaclePlan`.
 6. Review, with the pace it implies, and "Add checkpoints at 25, 50, 75 and 100%" for money and numbers.
@@ -603,18 +652,26 @@ preselects; the person can always change it.
 
 | In the title | Suggest |
 |---|---|
-| a currency code or symbol, or "save", "buy", "pay off", "raise", "earn", "sales", "revenue" | `FINANCIAL` (`PURCHASE`, `SAVINGS` or `BUSINESS`), and fill in the amount ("40M", "2.5m", "500k", "1,200,000") |
-| a number and a unit: "read 24 books", "lose 8 kg", "run 100 km" | `METRIC` (`LEARNING`, `HEALTH`), and fill in the unit and target. "Lose" and "reduce" ask for the starting value |
+| a currency code or symbol, or "save", "buy", "pay off", "raise", "earn", "sales", "revenue" | `FINANCIAL` (Purchase, Savings or Business), and fill in the amount ("40M", "2.5m", "500k", "1,200,000") |
+| a number and a unit: "read 24 books", "lose 8 kg", "run 100 km" | `METRIC` (Learning, Health), and fill in the unit and target. "Lose" and "reduce" ask for the starting value |
 | anything else | `MILESTONE` |
+
+It also suggests one of the starter categories, until the person taps or types one: from then on theirs
+stays, whatever becomes of the title.
 
 Hide the money card when `TARGETS` is off, and the project picker when `PROJECTS_TASKS` is.
 
-**`/goals`**: tabs for Active, Paused, Completed and Archived; category filter; cards with title, percent,
-pace, days left and the one next thing to do. A goal at 100% that is still active offers "Mark complete".
+**Showing a category.** It is shown as it is written. The starters and "Other" have an icon each, whatever
+their case; anything else has a neutral tag icon.
+
+**`/goals`**: tabs for Active, Paused, Completed and Archived; a category filter offering the `categories` in
+the answer, and the one being filtered by; cards with title, percent, pace, days left and the one next
+thing to do. A goal at 100% that is still active offers "Mark complete".
 
 **`/goals/:id`**: the progress for its mode; steps; check-ins (METRIC) or its targets with their charts
 (FINANCIAL); why and obstacle; the linked project. Actions follow `canManage` and `canRecord`. Edit the
-amount here only when `isOneToOne`; otherwise link to the target. METRIC and MILESTONE goals offer "Add
+amount, and for a target counted from the books which ones and what counts, here only when `isOneToOne`;
+otherwise link to the target. METRIC and MILESTONE goals offer "Add
 financial target".
 
 **Archive and delete** ask what to do with linked targets when there are any, and say that recorded amounts

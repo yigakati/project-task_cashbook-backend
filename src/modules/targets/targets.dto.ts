@@ -61,11 +61,20 @@ export const updateTargetSchema = z.object({
     remindToRecord: z.boolean().optional(),
 }).strict().refine((dto) => Object.keys(dto).length > 0, 'Nothing to change');
 
+/**
+ * Narrows a list to what is counted from the books: "all_books" = from every
+ * book in the workspace, an id = from that book by name. A target counted from
+ * every book includes that one too, but answers only to "all_books".
+ */
+export const bookFilterSchema = z.union([z.literal('all_books'), z.string().uuid()]);
+export type BookFilter = z.infer<typeof bookFilterSchema>;
+
 export const targetListQuerySchema = z.object({
     /** current = running or not yet started; ended = period over; archived; all. */
     status: z.enum(['current', 'ended', 'archived', 'all']).default('current'),
     /** "me" = targets assigned to the viewer. */
     assignee: z.union([z.literal('me'), z.literal('business'), z.string().uuid()]).optional(),
+    cashbookId: bookFilterSchema.optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 

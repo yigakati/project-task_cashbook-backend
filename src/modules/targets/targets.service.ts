@@ -47,6 +47,7 @@ import {
     resolvePreset,
 } from './target-progress';
 import {
+    BookFilter,
     ContributionListQuery,
     CreateContributionDto,
     CreateTargetDto,
@@ -98,6 +99,11 @@ const asEntryDate = (instant: Date) =>
 /** What one hand-recorded amount adds to its target. */
 const signedAmount = (kind: TargetContributionKind, amount: Decimal | string) =>
     (kind === TargetContributionKind.WITHDRAWAL ? new Decimal(amount).negated() : new Decimal(amount));
+/** Targets counted from the books that `cashbookId` on a list asks for. */
+export const countsFrom = (books: BookFilter) => ({
+    source: TargetSource.BOOKS,
+    cashbooks: books === 'all_books' ? { none: {} } : { some: { cashbookId: books } },
+}) satisfies Prisma.TargetWhereInput;
 const minDate = (a: BusinessDate, b: BusinessDate) => (a < b ? a : b);
 const maxDate = (a: BusinessDate, b: BusinessDate) => (a > b ? a : b);
 export const formatAmount = (value: string | Decimal, currency: string) =>
@@ -157,6 +163,7 @@ export class TargetsService {
                         archivedAt: null,
                         endDate: query.status === 'current' ? { gte: todayColumn } : { lt: todayColumn },
                     }),
+            ...(query.cashbookId && countsFrom(query.cashbookId)),
         };
 
         // The viewer's own first, then whatever ends soonest. Fetched as two
@@ -341,7 +348,8 @@ export class TargetsService {
         this.assertPeriod(period.startDate, period.endDate, workingDays);
         this.assertSourceFields(existing.source, dto);
         if (dto.assigneeId !== undefined) await assertAssignable(tx, workspace, dto.assigneeId, 'target');
-        const cashbookIds = dto.cashbookIds ? await this.validCashbookIds(workspaceId, dto.cashbookIds, tx) : null;
+        const scope = existing.cashbooks.map((c) => c.cashbookId);
+        const cashbookIds = dto.cashbookIds ? await this.validCashbookIds(workspaceId, dto.cashbookIds, tx, scope) : null;
 
         const amount = dto.amount !== undefined ? new Decimal(dto.amount) : new Decimal(existing.amount);
         const openingTouched = dto.openingAmount !== undefined || dto.openingDate !== undefined || dto.period !== undefined;
@@ -420,7 +428,7 @@ export class TargetsService {
                     || !sameList(workingDays, existing.workingDays)
                     || (dto.assigneeId !== undefined && dto.assigneeId !== existing.assigneeId)
                     || (openingTouched && (!opening.amount.eq(existing.openingAmount) || opening.date !== openingDate))
-                    || (cashbookIds !== null && !sameList(cashbookIds, existing.cashbooks.map((c) => c.cashbookId))),
+                    || (cashbookIds !== null && !sameList(cashbookIds, scope)),
             },
         };
     }
@@ -1123,11 +1131,16 @@ export class TargetsService {
         };
     }
 
-    private async validCashbookIds(workspaceId: string, ids: string[], db: Db) {
+    /**
+     * The chosen books, each once, or refused. One deleted since stays valid for
+     * a target that already counts it (`current`): what it holds is still part
+     * of the figure, and leaving it out has to be somebody's choice.
+     */
+    private async validCashbookIds(workspaceId: string, ids: string[], db: Db, current: string[] = []) {
         const unique = [...new Set(ids)];
         if (unique.length === 0) return [];
         const found = await db.cashbook.findMany({
-            where: { id: { in: unique }, workspaceId, isActive: true },
+            where: { id: { in: unique }, workspaceId, OR: [{ isActive: true }, { id: { in: current } }] },
             select: { id: true },
         });
         if (found.length !== unique.length) {
