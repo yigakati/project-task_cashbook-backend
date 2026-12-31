@@ -51,11 +51,11 @@ const goalOf = async (s: Shop, id: string, who = s.owner) => ok(await who.api('g
 const targetOf = async (s: Shop, id: string) => ok(await s.owner.api('get', `${s.path}/targets/${id}`), 200);
 
 const money = (over: object = {}, target: object = {}) => ({
-    title: 'Buy a car', trackingMode: 'FINANCIAL', category: 'PURCHASE',
+    title: 'Buy a car', trackingMode: 'FINANCIAL', category: 'Purchase',
     startDate: day(-9), targetDate: day(30), target: { amount: '1000000', ...target }, ...over,
 });
 const books = (over: object = {}) => ({
-    title: 'Read 24 books', trackingMode: 'METRIC', category: 'LEARNING', startDate: day(-9),
+    title: 'Read 24 books', trackingMode: 'METRIC', category: 'Learning', startDate: day(-9),
     metricUnit: 'books', metricTargetValue: '24', ...over,
 });
 const licence = (over: object = {}) => ({
@@ -123,7 +123,7 @@ describe('a financial goal (§3.1)', () => {
         expect(goal.linkedTargets).toHaveLength(1);
         expect(goal.linkedTargets[0]).toMatchObject({
             id: goal.primaryTargetId, isPrimary: true, name: 'Buy a car', source: 'MANUAL', repeats: false,
-            startDate: day(-9), endDate: day(30), goal: { id: goal.id, title: 'Buy a car', category: 'PURCHASE' },
+            startDate: day(-9), endDate: day(30), goal: { id: goal.id, title: 'Buy a car', category: 'Purchase' },
         });
         expect(goal.linkedTargets[0].series).toHaveLength(40);
         // The checkpoint already passed by what was saved before.
@@ -142,11 +142,11 @@ describe('a financial goal (§3.1)', () => {
                 entryDate: DateTime.now().setZone(ZONE).set({ hour: 0, minute: 1 }).toJSDate(), status: 'POSTED',
             },
         });
-        const goal = ok(await post(s, money({ title: 'Best month', category: 'BUSINESS' }, { cashbookIds: [book.id] })), 201);
+        const goal = ok(await post(s, money({ title: 'Best month', category: 'Business' }, { cashbookIds: [book.id] })), 201);
         expect(goal.linkedTargets[0]).toMatchObject({ source: 'BOOKS', cashbooks: [{ id: book.id }] });
         expect(goal.progress).toMatchObject({ percent: 40, financial: { achieved: '400000.00' } });
 
-        const savings = ok(await post(s, money({ category: 'SAVINGS' }, { source: 'BOOKS', metric: 'NET' })), 201);
+        const savings = ok(await post(s, money({ category: 'Savings' }, { source: 'BOOKS', metric: 'NET' })), 201);
         expect(savings.linkedTargets[0]).toMatchObject({ source: 'BOOKS', metric: 'NET' });
     });
 
@@ -155,8 +155,8 @@ describe('a financial goal (§3.1)', () => {
         const before = await rowsOf();
         // Each of these is only found out by the target's own rules.
         no(await post(s, money({}, { openingAmount: '1000000' })), 400, 'INVALID_OPENING');
-        no(await post(s, money({ category: 'BUSINESS' }, { cashbookIds: [missing] })), 400, 'INVALID_CASHBOOK');
-        no(await post(s, money({ category: 'BUSINESS' }, { remindToRecord: true })), 400, 'INVALID_SOURCE_FIELD');
+        no(await post(s, money({ category: 'Business' }, { cashbookIds: [missing] })), 400, 'INVALID_CASHBOOK');
+        no(await post(s, money({ category: 'Business' }, { remindToRecord: true })), 400, 'INVALID_SOURCE_FIELD');
         no(await post(s, money({ targetDate: day(6 * 366) })), 400, 'INVALID_PERIOD');
         expect(await rowsOf()).toEqual(before);
         expect(await testPrisma.auditLog.count({ where: { workspaceId: s.id } })).toBe(0);
@@ -555,7 +555,7 @@ describe('a goal tracked by a number (§2.3)', () => {
     it('comes down: 88 kg to 80 kg', async () => {
         const s = await shop();
         const goal = ok(await post(s, books({
-            title: 'Lose 8 kg', category: 'HEALTH', metricUnit: 'kg', metricStartValue: '88', metricTargetValue: '80',
+            title: 'Lose 8 kg', category: 'Health', metricUnit: 'kg', metricStartValue: '88', metricTargetValue: '80',
         })), 201);
         expect(goal.metricDirection).toBe('DECREASE');
         ok(await checkIn(s, goal.id, '3.5', { kind: 'REDUCTION' }), 201);
@@ -1015,7 +1015,7 @@ describe('taking back what was never reached (§2.5, §2.6)', () => {
                     entryDate: DateTime.now().setZone(ZONE).minus({ days: 1 }).set({ hour: 12 }).toJSDate(),
                 },
             });
-            const goal = ok(await post(s, money({ category: 'BUSINESS', autoGenerateQuartiles: true }, { metric })), 201);
+            const goal = ok(await post(s, money({ category: 'Business', autoGenerateQuartiles: true }, { metric })), 201);
             const sale = await enter('INCOME', '1000000');
             expect((await pass()).achieved).toBe(1);
             return { s, goal, sale, enter };
@@ -1389,10 +1389,156 @@ describe('the list (§6.1)', () => {
         expect(await ids('?status=archived')).toEqual([archived]);
         expect(await ids('?status=all')).toHaveLength(7);
         expect(await ids('?trackingMode=METRIC')).toEqual([soon]);
-        expect(await ids('?category=LEARNING')).toEqual([soon]);
+        expect(await ids('?category=Learning')).toEqual([soon]);
         expect(await ids('?assignee=me')).toEqual([mine]);
         expect(await ids('?assignee=business')).toEqual([soon, late, open]);
         no(await s.owner.api('get', `${s.path}/goals?status=current`), 400, 'VALIDATION_ERROR');
+    });
+});
+
+describe('categories (§1)', () => {
+    const inCategory = (category: unknown, over: object = {}) => licence({ category, ...over });
+    const saved = async (s: Shop, category: unknown, over: object = {}) => ok(await post(s, inCategory(category, over)), 201);
+    const rename = async (s: Shop, id: string, category: string) =>
+        ok(await s.owner.api('patch', `${s.path}/goals/${id}`, { category }), 200).category as string;
+    const list = async (s: Shop, query = '', who = s.owner) => {
+        const res = await who.api('get', `${s.path}/goals${query}`);
+        expect(res.status, res.body.message).toBe(200);
+        return {
+            titles: res.body.data.map((g: { title: string }) => g.title).sort() as string[],
+            categories: res.body.categories as string[],
+        };
+    };
+
+    it('are whatever people call them, tidied up', async () => {
+        const s = await shop();
+        expect((await saved(s, 'Real Estate')).category).toBe('Real Estate');
+        expect((await saved(s, 'MBA')).category).toBe('MBA');
+        const fees = await saved(s, '  School \t\n  Fees ');
+        expect(fees.category).toBe('School Fees');
+        expect((await goalOf(s, fees.id)).category).toBe('School Fees');
+        expect((await saved(s, undefined)).category).toBe('Other');
+        expect(await rename(s, fees.id, ' Farm   Expansion ')).toBe('Farm Expansion');
+
+        const longest = 'x'.repeat(60);
+        expect((await saved(s, ` ${longest} `)).category).toBe(longest);
+        for (const refusedOne of [`${longest}x`, '', '   ', null, 5]) {
+            no(await post(s, inCategory(refusedOne)), 400, 'VALIDATION_ERROR');
+            no(await s.owner.api('patch', `${s.path}/goals/${fees.id}`, { category: refusedOne }), 400, 'VALIDATION_ERROR');
+        }
+        no(await s.owner.api('get', `${s.path}/goals?category=${longest}x`), 400, 'VALIDATION_ERROR');
+        expect((await goalOf(s, fees.id)).category).toBe('Farm Expansion');
+    });
+
+    it.each([
+        ['SAVINGS', 'Savings'], ['PURCHASE', 'Purchase'], ['BUSINESS', 'Business'], ['HEALTH', 'Health'],
+        ['LEARNING', 'Learning'], ['PERSONAL', 'Personal'], ['CUSTOM', 'Other'],
+    ])('take %s, as an app that is not updated yet sends it, for %s', async (former, name) => {
+        const s = await shop();
+        const goal = await saved(s, former, { title: 'By its old name' });
+        expect(goal.category).toBe(name);
+        await saved(s, 'Something else');
+        expect((await list(s, `?category=${former}`)).titles).toEqual(['By its old name']);
+        expect(await rename(s, goal.id, 'MBA')).toBe('MBA');
+        expect(await rename(s, goal.id, former)).toBe(name);
+    });
+
+    it('are spelt one way across a workspace, and a goal alone in one can correct it', async () => {
+        const [s, elsewhere] = [await shop(), await shop()];
+        await saved(elsewhere, 'REAL ESTATE');
+        const first = await saved(s, 'real estate');
+        expect(first.category).toBe('real estate');
+        expect(await rename(s, first.id, 'Real Estate')).toBe('Real Estate');
+
+        const second = await saved(s, 'REAL estate');
+        expect(second.category).toBe('Real Estate');
+        const third = await saved(s, 'Travel');
+        expect(await rename(s, third.id, 'real  ESTATE')).toBe('Real Estate');
+        // Shared now, so one goal cannot respell it for the others.
+        expect(await rename(s, first.id, 'real estate')).toBe('Real Estate');
+        expect((await list(s)).categories).toEqual(['Real Estate']);
+
+        const written = await testPrisma.auditLog.findMany({
+            where: { resourceId: { in: [second.id, third.id] } }, orderBy: { createdAt: 'asc' }, select: { details: true },
+        });
+        expect(written.map(({ details }) => (details as { category: string }).category)).toEqual(['Real Estate', 'Travel', 'Real Estate']);
+    });
+
+    it('are only ever compared with themselves, whatever characters are in them', async () => {
+        const s = await shop();
+        for (const category of ['100 days', '100%', 'A_B', 'AxB', 'c\\d', 'cd']) {
+            expect((await saved(s, category, { title: category })).category).toBe(category);
+        }
+        for (const [asked, found] of [['100%', '100%'], ['a_b', 'A_B'], ['axb', 'AxB'], ['C\\D', 'c\\d'], ['%', null]] as const) {
+            expect((await list(s, `?category=${encodeURIComponent(asked)}`)).titles, asked).toEqual(found ? [found] : []);
+        }
+        expect((await saved(s, 'a_b')).category).toBe('A_B');
+        expect((await saved(s, 'C\\D')).category).toBe('c\\d');
+    });
+
+    it('filter the list whatever their case, and are listed with it whatever the filters', async () => {
+        const s = await shop();
+        await saved(s, 'Real Estate', { title: 'Plot' });
+        const paused = await saved(s, 'Real Estate', { title: 'Flat' });
+        const archived = await saved(s, 'Health', { title: 'Run' });
+        const done = await saved(s, 'business', { title: 'Shop' });
+        ok(await s.owner.api('patch', `${s.path}/goals/${paused.id}`, { status: 'PAUSED' }), 200);
+        ok(await s.owner.api('patch', `${s.path}/goals/${done.id}`, { status: 'COMPLETED' }), 200);
+        ok(await s.owner.api('post', `${s.path}/goals/${archived.id}/archive`), 200);
+
+        expect((await list(s, '?category=real estate')).titles).toEqual(['Plot']);
+        expect((await list(s, '?category=%20REAL%20%20ESTATE&status=all')).titles).toEqual(['Flat', 'Plot']);
+        for (const query of ['', '?status=paused', '?status=archived&limit=1', '?category=Travel', '?trackingMode=METRIC', '?assignee=me']) {
+            expect((await list(s, query)).categories, query).toEqual(['business', 'Health', 'Real Estate']);
+        }
+
+        // Two saved at the same moment can still differ. They are listed as one, and found together.
+        await testPrisma.goal.update({ where: { id: paused.id }, data: { category: 'REAL ESTATE' } });
+        expect((await list(s)).categories).toEqual(['business', 'Health', 'Real Estate']);
+        expect((await list(s, '?category=Real Estate&status=all')).titles).toEqual(['Flat', 'Plot']);
+        expect((await list(await shop())).categories).toEqual([]);
+    });
+
+    it('are shown to a member only for the goals that are theirs', async () => {
+        const s = await shop();
+        const [cashier, newcomer] = [await memberOf(s), await memberOf(s)];
+        const manager = await memberOf(s, WorkspaceRole.GENERAL_MANAGER);
+        await saved(s, 'Selling the company');
+        await saved(s, 'Mortgage', { assigneeId: s.owner.id });
+        await saved(s, 'School Fees', { assigneeId: cashier.id });
+        const old = await saved(s, 'Wedding', { assigneeId: cashier.id });
+        ok(await s.owner.api('post', `${s.path}/goals/${old.id}/archive`), 200);
+
+        const everything = ['Mortgage', 'School Fees', 'Selling the company', 'Wedding'];
+        expect((await list(s)).categories).toEqual(everything);
+        expect((await list(s, '', manager)).categories).toEqual(everything);
+        for (const query of ['', '?status=all', '?assignee=business', `?assignee=${s.owner.id}`, '?category=Mortgage']) {
+            expect((await list(s, query, cashier)).categories, query).toEqual(['School Fees', 'Wedding']);
+            expect((await list(s, query, newcomer)).categories, query).toEqual([]);
+        }
+        expect((await list(s, '?category=Mortgage&status=all', cashier)).titles).toEqual([]);
+    });
+
+    it('count the books for a business goal however that is written, and only for that', async () => {
+        const s = await shop();
+        const sourceFor = async (category: string) => ok(await post(s, money({ category })), 201).linkedTargets[0].source;
+        for (const category of ['business', 'Business', 'BUSINESS', ' bUsInEsS ']) expect(await sourceFor(category), category).toBe('BOOKS');
+        for (const category of ['Business trip', 'Real Estate']) expect(await sourceFor(category), category).toBe('MANUAL');
+
+        const steps = await saved(s, 'business');
+        const upgraded = ok(await s.owner.api('post', `${s.path}/goals/${steps.id}/targets`, {
+            target: { amount: '1000', endDate: day(30) },
+        }), 201);
+        expect(upgraded.linkedTargets[0]).toMatchObject({ source: 'BOOKS', goal: { category: 'business' } });
+    });
+
+    it('go with the goal on its target', async () => {
+        const s = await shop();
+        const goal = ok(await post(s, money({ category: 'Real Estate' })), 201);
+        expect((await targetOf(s, goal.primaryTargetId)).goal).toEqual({ id: goal.id, title: 'Buy a car', category: 'Real Estate' });
+        await rename(s, goal.id, 'Property Investment');
+        const targets = ok(await s.owner.api('get', `${s.path}/targets`), 200);
+        expect(targets.map((t: { goal: object }) => t.goal)).toEqual([{ id: goal.id, title: 'Buy a car', category: 'Property Investment' }]);
     });
 });
 
@@ -1453,7 +1599,7 @@ describe("the books, whatever time zone the database's session is in", () => {
             period: { kind: 'custom', startDate: day(-3), endDate: day() },
         });
         const goal = ok(await post(s, money(
-            { title: 'Sell more', category: 'BUSINESS', startDate: day(-3), targetDate: day() },
+            { title: 'Sell more', category: 'Business', startDate: day(-3), targetDate: day() },
             { source: 'BOOKS', metric: 'MONEY_IN', amount: '1000' },
         )), 201);
 
@@ -1504,7 +1650,7 @@ describe('which books a goal and its targets count (§3.2, §6.1)', () => {
         return { s, main, online, rentals, entry };
     }
     const sales = (target: object = {}, over: object = {}) =>
-        money({ title: 'Sales', category: 'BUSINESS', ...over }, { source: 'BOOKS', amount: '1000', ...target });
+        money({ title: 'Sales', category: 'Business', ...over }, { source: 'BOOKS', amount: '1000', ...target });
     const reached = async (s: Shop, id: string) => {
         const goal = await goalOf(s, id);
         return {
