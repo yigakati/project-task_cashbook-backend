@@ -18,7 +18,7 @@ import { resolveService } from '../container';
 import { addWorkspaceMember, createCashbook, createUser, createWorkspace } from '../factories';
 import { forgetPlatformCache, loadApp, ok, person, refused, type Person } from '../features/on-off.harness';
 import { GoalsService } from '../../modules/goals/goals.service';
-import { TargetsService } from '../../modules/targets/targets.service';
+import { SYSTEM, TargetsService } from '../../modules/targets/targets.service';
 import { NotificationsService } from '../../modules/notifications/notifications.service';
 import { AccountDeletionService, purgeWorkspace } from '../../modules/account-deletion/account-deletion.service';
 import type { FeatureKeyId } from '../../core/features/feature-catalog';
@@ -1424,5 +1424,56 @@ describe('leaving', () => {
         await testPrisma.$transaction((tx) => purgeWorkspace(tx, s.id));
         expect(await rowsOf()).toEqual({ goals: 0, targets: 0, milestones: 0 });
         expect(await testPrisma.goalCheckIn.count()).toBe(0);
+    });
+});
+
+/*
+ * Entry times are stored as UTC clock times without a zone. Postgres compares
+ * one with an instant by reading it in the session's own time zone, so on a
+ * server that isn't set to UTC the edges of the period would shift by hours.
+ */
+describe("the books, whatever time zone the database's session is in", () => {
+    const at = (offset: number, hour: number, minute: number) =>
+        DateTime.now().setZone(ZONE).plus({ days: offset }).set({ hour, minute, second: 0, millisecond: 0 }).toJSDate();
+
+    it.each(['UTC', 'Africa/Kampala', 'America/New_York'])('counts the first and last local hours, and nothing outside them, in %s', async (zone) => {
+        const s = await shop();
+        const book = await createCashbook(s.id, s.owner.id);
+        const entry = (when: Date, amount: string) => testPrisma.entry.create({
+            data: { cashbookId: book.id, createdById: s.owner.id, type: 'INCOME', amount, description: 'Sale', entryDate: when, status: 'POSTED' },
+        });
+        await entry(at(-3, 0, 30), '100'); // the first local hour of the first day
+        await entry(at(-1, 12, 0), '1');
+        await entry(at(0, 23, 30), '10'); // the last local hour of the last day
+        await entry(at(-4, 23, 30), '4000'); // an hour before it starts
+        await entry(at(1, 0, 30), '5000'); // an hour after it ends
+
+        const target = await standalone(s, {
+            name: 'Sales', source: 'BOOKS', metric: 'MONEY_IN', amount: '1000',
+            period: { kind: 'custom', startDate: day(-3), endDate: day() },
+        });
+        const goal = ok(await post(s, money(
+            { title: 'Sell more', category: 'BUSINESS', startDate: day(-3), targetDate: day() },
+            { source: 'BOOKS', metric: 'MONEY_IN', amount: '1000' },
+        )), 201);
+
+        const seen = await testPrisma.$transaction(async (tx) => {
+            await tx.$executeRawUnsafe(`SET LOCAL TIME ZONE '${zone}'`);
+            const [{ TimeZone }] = await tx.$queryRaw<[{ TimeZone: string }]>`SHOW TIME ZONE`;
+            const targets = new TargetsService(tx as never);
+            return {
+                TimeZone,
+                target: await targets.get(s.id, target.id, SYSTEM),
+                goal: await new GoalsService(tx as never, targets).get(s.id, goal.id, SYSTEM),
+            };
+        });
+
+        expect(seen.TimeZone).toBe(zone);
+        const counted = [[day(-3), '100.00'], [day(-2), '0.00'], [day(-1), '1.00'], [day(), '10.00']];
+        for (const { progress, series } of [seen.target, seen.goal.linkedTargets[0]]) {
+            expect(progress.achieved).toBe('111.00');
+            expect(series.map((p) => [p.date, p.actual])).toEqual(counted);
+        }
+        expect(seen.goal.progress.financial?.achieved).toBe('111.00');
     });
 });

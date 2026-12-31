@@ -87,6 +87,14 @@ export interface Viewer {
 export const SYSTEM: Viewer = { userId: '', role: WorkspaceRole.OWNER };
 
 const dateOf = (column: Date): BusinessDate => column.toISOString().slice(0, 10);
+/**
+ * An instant as `entries.entry_date` holds it: a UTC clock time with no zone.
+ * Compared as it is, Postgres would read the column in the session's own time
+ * zone, moving the edges of the period on any server that isn't set to UTC.
+ * Converting this side, not the column, keeps the index in use.
+ */
+const asEntryDate = (instant: Date) =>
+    Prisma.sql`(${instant.toISOString()}::timestamptz AT TIME ZONE 'UTC')`;
 /** What one hand-recorded amount adds to its target. */
 const signedAmount = (kind: TargetContributionKind, amount: Decimal | string) =>
     (kind === TargetContributionKind.WITHDRAWAL ? new Decimal(amount).negated() : new Decimal(amount));
@@ -1181,8 +1189,8 @@ export class TargetsService {
             JOIN cashbooks c ON c.id = e.cashbook_id
             WHERE c.workspace_id = ${target.workspaceId}::uuid
               AND e.status = 'POSTED'
-              AND e.entry_date >= ${fromUtc}
-              AND e.entry_date < ${toUtc}
+              AND e.entry_date >= ${asEntryDate(fromUtc)}
+              AND e.entry_date < ${asEntryDate(toUtc)}
               ${cashbookIds.length > 0 ? Prisma.sql`AND e.cashbook_id = ANY(${cashbookIds}::uuid[])` : Prisma.empty}
               ${target.assigneeId ? Prisma.sql`AND e.created_by_id = ${target.assigneeId}::uuid` : Prisma.empty}
             GROUP BY 1`;
