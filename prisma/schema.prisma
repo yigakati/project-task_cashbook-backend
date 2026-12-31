@@ -4364,16 +4364,6 @@ model TargetContribution {
 // far along it is (docs/goals-architecture.md). Money is never tracked here: a
 // FINANCIAL goal is measured by the Target(s) linked to it.
 
-enum GoalCategory {
-  PURCHASE
-  SAVINGS
-  BUSINESS
-  HEALTH
-  LEARNING
-  PERSONAL
-  CUSTOM
-}
-
 enum GoalTrackingMode {
   /// Measured by its linked target(s), in the workspace currency.
   FINANCIAL
@@ -4407,7 +4397,10 @@ model Goal {
   workspaceId            String               @map("workspace_id") @db.Uuid
   title                  String
   description            String?
-  category               GoalCategory         @default(CUSTOM)
+  /// Whatever people call it, spelt one way across the workspace. Matched
+  /// whatever its case, by an index on LOWER(category) that is only in the
+  /// migration, since Prisma cannot express it.
+  category               String               @default("Other") @db.VarChar(60)
   trackingMode           GoalTrackingMode     @map("tracking_mode")
   status                 GoalStatus           @default(ACTIVE)
   /// Business dates in the workspace's timezone, both inclusive. A FINANCIAL

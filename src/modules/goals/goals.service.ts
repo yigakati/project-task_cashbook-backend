@@ -85,6 +85,8 @@ interface Measured {
 }
 
 const dateOf = (column: Date): BusinessDate => column.toISOString().slice(0, 10);
+/** The same category, whatever its case. The database matches a pattern here, so what has a meaning in one is escaped. */
+const sameCategory = (name: string) => ({ equals: name.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' as const });
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 /** What one check-in adds to the number it counts. */
 const signedValue = (kind: GoalCheckInKind, value: Decimal) => (kind === GoalCheckInKind.REDUCTION ? value.negated() : value);
@@ -129,7 +131,7 @@ export class GoalsService {
             workspaceId,
             ...assignee,
             ...(query.status !== 'all' && { status: query.status.toUpperCase() as GoalStatus }),
-            ...(query.category && { category: query.category }),
+            ...(query.category && { category: sameCategory(query.category) }),
             ...(query.trackingMode && { trackingMode: query.trackingMode }),
             // Only a live target measures a goal, except on an archived goal,
             // whose targets may have been archived along with it.
@@ -169,9 +171,10 @@ export class GoalsService {
             : [];
 
         const goals = [...mine, ...others];
-        const [{ today, measured }, projects] = await Promise.all([
+        const [{ today, measured }, projects, categories] = await Promise.all([
             this.measure(workspaceId, goals, viewer),
             this.visibleProjects(workspaceId, viewer, goals),
+            this.categories(workspaceId, viewer),
         ]);
         return {
             data: measured.map((m) => ({
@@ -196,6 +199,7 @@ export class GoalsService {
             })),
             today,
             canManage: this.manages(viewer),
+            categories,
         };
     }
 
@@ -245,7 +249,7 @@ export class GoalsService {
                     workspaceId,
                     title: dto.title,
                     description: dto.description || null,
-                    category: dto.category,
+                    category: await this.asSpelt(tx, workspaceId, dto.category),
                     trackingMode: mode,
                     startDate: toDateColumn(startDate),
                     targetDate: targetDate && toDateColumn(targetDate),
@@ -273,7 +277,7 @@ export class GoalsService {
             });
             await tx.auditLog.create({
                 data: this.audit(workspaceId, viewer, AuditAction.GOAL_CREATED, 'goal', goal.id, {
-                    title: dto.title, trackingMode: mode, category: dto.category, startDate, targetDate,
+                    title: dto.title, trackingMode: mode, category: goal.category, startDate, targetDate,
                 }),
             });
 
@@ -329,6 +333,9 @@ export class GoalsService {
                 await assertAssignable(tx, workspace, dto.assigneeId!, 'goal');
             }
 
+            const category = dto.category !== undefined
+                ? await this.asSpelt(tx, workspaceId, dto.category, goalId)
+                : undefined;
             const metricTouched = mode === GoalTrackingMode.METRIC && (
                 modeChanged || dto.metricUnit !== undefined || dto.metricStartValue !== undefined
                 || dto.metricTargetValue !== undefined || dto.metricDirection !== undefined
@@ -346,7 +353,7 @@ export class GoalsService {
                 where: { id: goalId },
                 data: {
                     ...(dto.title !== undefined && { title: dto.title }),
-                    ...(dto.category !== undefined && { category: dto.category }),
+                    ...(category !== undefined && { category }),
                     ...(dto.description !== undefined && { description: dto.description || null }),
                     ...(dto.why !== undefined && { why: dto.why || null }),
                     ...(dto.obstacle !== undefined && { obstacle: dto.obstacle || null }),
@@ -403,7 +410,9 @@ export class GoalsService {
             }
 
             await tx.auditLog.create({
-                data: this.audit(workspaceId, viewer, AuditAction.GOAL_UPDATED, 'goal', goalId, dto),
+                data: this.audit(workspaceId, viewer, AuditAction.GOAL_UPDATED, 'goal', goalId, {
+                    ...dto, ...(category !== undefined && { category }),
+                }),
             });
             return {
                 result: undefined,
@@ -1035,6 +1044,39 @@ export class GoalsService {
         return this.findVisible(tx, workspaceId, goalId, viewer);
     }
 
+    /**
+     * Every category among the goals the viewer may see, whatever their status
+     * or the list's filters. Each once, spelt as its first goal has it.
+     */
+    private async categories(workspaceId: string, viewer: Viewer) {
+        const found = await this.prisma.goal.groupBy({
+            by: ['category'],
+            where: { workspaceId, ...(!this.seesAll(viewer) && { assigneeId: viewer.userId }) },
+            _min: { createdAt: true },
+            orderBy: [{ _min: { createdAt: 'asc' } }, { category: 'asc' }],
+        });
+        const names = new Map<string, string>();
+        for (const { category } of found) {
+            const key = category.toLowerCase();
+            if (!names.has(key)) names.set(key, category);
+        }
+        return [...names.values()].sort((a, b) => a.localeCompare(b, 'en'));
+    }
+
+    /**
+     * A category as another of the workspace's goals already spells it, so that
+     * "real estate" joins "Real Estate". The goal being changed doesn't count:
+     * with no other in its category, its spelling can be corrected.
+     */
+    private async asSpelt(tx: Tx, workspaceId: string, category: string, goalId?: string) {
+        const other = await tx.goal.findFirst({
+            where: { workspaceId, category: sameCategory(category), ...(goalId && { id: { not: goalId } }) },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            select: { category: true },
+        });
+        return other?.category ?? category;
+    }
+
     /** The projects these goals link to that the viewer may open, with how their tasks stand. */
     private async visibleProjects(workspaceId: string, viewer: Viewer, goals: GoalRow[], db: Db = this.prisma) {
         const ids = [...new Set(goals.flatMap((g) => g.linkedProjectId ?? []))];
@@ -1193,7 +1235,7 @@ export class GoalsService {
     ): CreateTargetDto {
         return {
             name,
-            source: money.source ?? (goal.category === 'BUSINESS' ? 'BOOKS' : 'MANUAL'),
+            source: money.source ?? (goal.category.toLowerCase() === 'business' ? 'BOOKS' : 'MANUAL'),
             metric: money.metric,
             amount: money.amount,
             period: { kind: 'custom', ...period },
