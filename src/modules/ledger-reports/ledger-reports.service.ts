@@ -13,11 +13,14 @@
  *    `byCurrency` array, mirroring the shape accounts.getNetWorth already uses.
  */
 import { injectable, inject } from 'tsyringe';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 
 const ZERO = new Decimal(0);
 const dec = (v: unknown) => new Decimal((v as string | number) ?? 0);
+
+// Bind a calendar date so the session time zone cannot shift either boundary.
+const asBusinessDate = (date: Date) => Prisma.sql`${date.toISOString().slice(0, 10)}::date`;
 
 export interface ReportPeriod {
     from: Date;
@@ -113,7 +116,7 @@ export class LedgerReportsService {
             FROM ledger_accounts la
             LEFT JOIN journal_lines jl
                    ON jl.ledger_account_id = la.id
-                  AND jl.entry_date <= ${asOf}
+                  AND jl.entry_date <= ${asBusinessDate(asOf)}
             WHERE la.workspace_id = ${workspaceId}::uuid
               AND la.class IN ('ASSET', 'LIABILITY', 'EQUITY')
               AND la.is_postable
@@ -135,8 +138,8 @@ export class LedgerReportsService {
             JOIN ledger_accounts la ON la.id = jl.ledger_account_id
             WHERE jl.workspace_id = ${workspaceId}::uuid
               AND la.class IN ('INCOME', 'EXPENSE')
-              AND jl.entry_date >= ${fiscalYearStart}
-              AND jl.entry_date <= ${asOf}
+              AND jl.entry_date >= ${asBusinessDate(fiscalYearStart)}
+              AND jl.entry_date <= ${asBusinessDate(asOf)}
             GROUP BY la.currency
         `;
 
@@ -215,8 +218,8 @@ export class LedgerReportsService {
             JOIN ledger_accounts la ON la.id = jl.ledger_account_id
             WHERE jl.workspace_id = ${workspaceId}::uuid
               AND la.class IN ('INCOME', 'EXPENSE')
-              AND jl.entry_date >= ${period.from}
-              AND jl.entry_date <= ${period.to}
+              AND jl.entry_date >= ${asBusinessDate(period.from)}
+              AND jl.entry_date <= ${asBusinessDate(period.to)}
               AND (${cashbookId ?? null}::uuid IS NULL OR jl.cashbook_id = ${cashbookId ?? null}::uuid)
             GROUP BY GROUPING SETS ((jl.cashbook_id, la.id, la.code, la.name, la.class, la.currency),
                                     (la.id, la.code, la.name, la.class, la.currency))
@@ -280,7 +283,7 @@ export class LedgerReportsService {
             FROM ledger_accounts la
             LEFT JOIN journal_lines jl
                    ON jl.ledger_account_id = la.id
-                  AND jl.entry_date <= ${asOf}
+                  AND jl.entry_date <= ${asBusinessDate(asOf)}
             WHERE la.workspace_id = ${workspaceId}::uuid
               AND la.is_postable
             GROUP BY la.id, la.code, la.name, la.class, la.currency
@@ -345,7 +348,7 @@ export class LedgerReportsService {
             SELECT COALESCE(SUM(debit - credit), 0) AS net
             FROM journal_lines
             WHERE ledger_account_id = ${ledgerAccountId}::uuid
-              AND entry_date < ${period.from}
+              AND entry_date < ${asBusinessDate(period.from)}
         `;
         const opening = dec(openingRow?.net);
 
@@ -366,8 +369,8 @@ export class LedgerReportsService {
             FROM journal_lines jl
             JOIN journal_entries je ON je.id = jl.journal_entry_id
             WHERE jl.ledger_account_id = ${ledgerAccountId}::uuid
-              AND jl.entry_date >= ${period.from}
-              AND jl.entry_date <= ${period.to}
+              AND jl.entry_date >= ${asBusinessDate(period.from)}
+              AND jl.entry_date <= ${asBusinessDate(period.to)}
             ORDER BY je.entry_date, je.seq, jl.line_number
         `;
 
@@ -417,8 +420,8 @@ export class LedgerReportsService {
                 JOIN ledger_accounts la ON la.id = jl.ledger_account_id
                 WHERE la.workspace_id = ${workspaceId}::uuid
                   AND la.is_cash_equivalent
-                  AND jl.entry_date >= ${period.from}
-                  AND jl.entry_date <= ${period.to}
+                  AND jl.entry_date >= ${asBusinessDate(period.from)}
+                  AND jl.entry_date <= ${asBusinessDate(period.to)}
             )
             SELECT la.class, la.code, la.name, la.currency,
                    SUM(jl.credit - jl.debit) AS cash_effect
@@ -438,8 +441,8 @@ export class LedgerReportsService {
             JOIN ledger_accounts la ON la.id = jl.ledger_account_id
             WHERE la.workspace_id = ${workspaceId}::uuid
               AND la.is_cash_equivalent
-              AND jl.entry_date >= ${period.from}
-              AND jl.entry_date <= ${period.to}
+              AND jl.entry_date >= ${asBusinessDate(period.from)}
+              AND jl.entry_date <= ${asBusinessDate(period.to)}
             GROUP BY la.currency
         `;
 
@@ -524,7 +527,7 @@ export class LedgerReportsService {
             SELECT jl.obligation_id, SUM(jl.debit - jl.credit) AS open_balance
             FROM journal_lines jl
             WHERE jl.ledger_account_id = ANY(${controls.map((c) => c.id)}::uuid[])
-              AND jl.entry_date <= ${asOf}
+              AND jl.entry_date <= ${asBusinessDate(asOf)}
             GROUP BY jl.obligation_id
             HAVING SUM(jl.debit - jl.credit) <> 0
         `;
